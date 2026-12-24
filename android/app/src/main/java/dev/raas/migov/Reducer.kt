@@ -1,0 +1,996 @@
+package dev.raas.migov
+
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import java.math.BigInteger
+import java.time.Instant
+import java.time.YearMonth
+import java.time.ZoneId
+import kotlin.math.max
+import kotlin.math.min
+
+data class ReduceOutcome(val state: CountryState?, val applied: Boolean, val error: String? = null)
+
+/**
+ * Deterministic reducer. The relay never runs this code; every device validates
+ * signatures first (SyncEngine) and then replays the same signed events here.
+ */
+object Reducer {
+    private const val PPM = 1_000_000L
+    private const val BPS = 10_000L
+    private const val DAY_MS = 86_400_000L
+
+    private fun fail(s: CountryState?, error: String) = ReduceOutcome(s, false, error)
+    private fun ok(s: CountryState) = ReduceOutcome(s, true, null)
+
+    // ---- payload helpers -------------------------------------------------
+    private fun JsonObject.reqStr(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+    private fun JsonObject.str(key: String, def: String = ""): String =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: def
+
+    private fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+    private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
+
+    // ---- public helpers --------------------------------------------------
+    fun monthKey(atMillis: Long, timezone: String): String {
+        val zone = try {
+            ZoneId.of(timezone)
+        } catch (e: Exception) {
+            ZoneId.of("America/Sao_Paulo")
+        }
+        val date = Instant.ofEpochMilli(atMillis).atZone(zone).toLocalDate()
+        return "%04d-%02d".format(date.year, date.monthValue)
+    }
+
+    fun addMonths(month: String, delta: Int): String = YearMonth.parse(month).plusMonths(delta.toLong()).toString()
+    fun previousMonth(month: String): String = addMonths(month, -1)
+
+    fun effectiveRatePpm(state: CountryState, atMillis: Long): Long {
+        val pending = state.pendingRate
+        return if (pending != null && atMillis >= pending.effectiveAt) pending.ratePpm else state.ratePpm
+    }
+
+    fun obligationsCents(state: CountryState): Long =
+        state.budgetAvailableCents + state.budgetCommittedCents +
+            state.accounts.values.sumOf { it.freeCents + it.reservedCents }
+
+    fun coverageOk(state: CountryState, ratePpm: Long = effectiveRatePpm(state, System.currentTimeMillis())): Boolean {
+        if (ratePpm <= 0) return false
+        val obligations = obligationsCents(state)
+        if (obligations <= 0L) return true
+        if (state.cajaCents < 0) return false
+        val left = BigInteger.valueOf(state.cajaCents).multiply(BigInteger.valueOf(ratePpm))
+        val right = BigInteger.valueOf(obligations).multiply(BigInteger.valueOf(PPM))
+        return left >= right
+    }
+
+    fun coveragePercent(state: CountryState, ratePpm: Long = effectiveRatePpm(state, System.currentTimeMillis())): Double? {
+        val obligations = obligationsCents(state)
+        if (obligations <= 0L) return 100.0
+        if (ratePpm <= 0) return null
+        val num = BigInteger.valueOf(state.cajaCents).multiply(BigInteger.valueOf(ratePpm)).multiply(BigInteger.valueOf(100))
+        val den = BigInteger.valueOf(obligations).multiply(BigInteger.valueOf(PPM))
+        return java.math.BigDecimal(num).divide(java.math.BigDecimal(den), 2, java.math.RoundingMode.HALF_UP).toDouble()
+    }
+
+    fun totalDebtCents(state: CountryState, minorId: String): Long =
+        state.fines.filter { it.minorId == minorId }.sumOf { it.debtCents }
+
+    fun hasBlockingFine(state: CountryState, minorId: String): Boolean =
+        state.fines.any { it.minorId == minorId && (it.status == FineStatus.PENDING || it.status == FineStatus.APPEAL_PENDING) }
+
+    fun mulDivHalfUp(a: Long, b: Long, divisor: Long): Long {
+        if (divisor <= 0) throw IllegalArgumentException("divisor")
+        if (a < 0 || b < 0) throw IllegalArgumentException("negative")
+        return BigInteger.valueOf(a).multiply(BigInteger.valueOf(b))
+            .add(BigInteger.valueOf(divisor / 2))
+            .divide(BigInteger.valueOf(divisor)).toLong()
+    }
+
+    fun realToCountryCents(realCents: Long, ratePpm: Long): Long = mulDivHalfUp(realCents, ratePpm, PPM)
+
+    fun countryToRealCents(countryCents: Long, ratePpm: Long): Long = mulDivHalfUp(countryCents, PPM, ratePpm)
+
+    fun countryToRealCentsFloor(countryCents: Long, ratePpm: Long): Long =
+        if (ratePpm <= 0) 0 else BigInteger.valueOf(countryCents).multiply(BigInteger.valueOf(PPM))
+            .divide(BigInteger.valueOf(ratePpm)).toLong()
+
+    private fun mulDiv3HalfUp(a: Long, b: Long, c: Long, divisor: Long): Long =
+        BigInteger.valueOf(a).multiply(BigInteger.valueOf(b)).multiply(BigInteger.valueOf(c))
+            .add(BigInteger.valueOf(divisor / 2)).divide(BigInteger.valueOf(divisor)).toLong()
+
+    // ---- internal helpers ------------------------------------------------
+    private fun member(s: CountryState, id: String): Member? = s.members.firstOrNull { it.deviceId == id && it.active }
+
+    private fun activeMinor(s: CountryState, id: String): Member? =
+        member(s, id)?.takeIf { it.role == Roles.MINOR && !it.settled }
+
+    private fun account(s: CountryState, id: String): Account = s.accounts[id] ?: Account(id)
+
+    private fun withAccount(s: CountryState, a: Account): CountryState =
+        s.copy(accounts = s.accounts + (a.deviceId to a))
+
+    private fun isGov(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.role == Roles.GOVERNMENT
+    private fun isBank(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.role == Roles.BANK
+    private fun isMinorAuthor(s: CountryState, e: EventInput, minorId: String): Boolean =
+        e.authorDeviceId == minorId && activeMinor(s, minorId) != null
+
+    private fun addLedger(
+        s: CountryState,
+        e: EventInput,
+        description: String,
+        amountCents: Long = 0,
+        currency: String = s.currency,
+        refId: String = "",
+        suffix: String = ""
+    ): CountryState {
+        val entry = LedgerEntry(
+            id = e.eventId + suffix,
+            at = e.createdAt,
+            type = e.type,
+            description = description,
+            amountCents = amountCents,
+            currency = currency,
+            actorId = e.authorDeviceId,
+            refId = refId
+        )
+        return s.copy(ledger = (s.ledger + entry).takeLast(2000))
+    }
+
+    private fun tracker(s: CountryState, month: String): MonthTracker = s.monthTrackers[month] ?: MonthTracker(month)
+
+    private fun withTracker(s: CountryState, month: String, tr: MonthTracker): CountryState =
+        s.copy(monthTrackers = s.monthTrackers + (month to tr))
+
+    private fun updateMinorStats(
+        s: CountryState,
+        month: String,
+        minorId: String,
+        transform: (MinorMonthStats) -> MinorMonthStats
+    ): CountryState {
+        val tr = tracker(s, month)
+        val per = tr.perMinor.toMutableMap()
+        per[minorId] = transform(per[minorId] ?: MinorMonthStats())
+        return withTracker(s, month, tr.copy(perMinor = per))
+    }
+
+    /** Applies amount to the oldest debts of [minorId]. Returns updated fines and amount actually applied. */
+    private fun applyDebtPayment(fines: List<Fine>, minorId: String, amount: Long): Pair<List<Fine>, Long> {
+        if (amount <= 0) return fines to 0
+        var remaining = amount
+        val result = fines.toMutableList()
+        val order = result.mapIndexedNotNull { idx, f ->
+            if (f.minorId == minorId && f.debtCents > 0) idx to f else null
+        }.sortedWith(compareBy({ it.second.createdAt }, { it.second.id }))
+        for ((idx, f) in order) {
+            if (remaining <= 0) break
+            val pay = min(remaining, f.debtCents)
+            remaining -= pay
+            var nf = f.copy(debtCents = f.debtCents - pay, paidCents = f.paidCents + pay)
+            if (nf.debtCents == 0L) nf = nf.copy(status = FineStatus.CLOSED, resolvedAt = nf.resolvedAt.takeIf { it > 0 } ?: 0)
+            result[idx] = nf
+        }
+        return result to (amount - remaining)
+    }
+
+    /** Credits "new free income" with the 80 % debt garnishment rule. */
+    private fun creditFreeWithDebtRule(
+        s: CountryState,
+        minorId: String,
+        amount: Long
+    ): Pair<CountryState, Long> {
+        if (amount <= 0) return s to 0
+        val debt = totalDebtCents(s, minorId)
+        val wanted = min(debt, mulDivHalfUp(amount, 80, 100))
+        val (newFines, applied) = applyDebtPayment(s.fines, minorId, wanted)
+        val acc = account(s, minorId)
+        var ns = s.copy(fines = newFines)
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents + (amount - applied)))
+        ns = ns.copy(budgetAvailableCents = ns.budgetAvailableCents + applied)
+        return ns to applied
+    }
+
+    // ---- entry point -----------------------------------------------------
+    fun reduce(state: CountryState?, event: EventInput): ReduceOutcome {
+        if (state == null) {
+            if (event.type != "country.create" && event.type != "state.sync") {
+                return fail(null, "not_bootstrapped")
+            }
+            return bootstrap(event)
+        }
+        if (event.countryId != state.countryId) return fail(state, "country_mismatch")
+        return try {
+            when (event.type) {
+                "country.create", "state.sync" -> fail(state, "already_bootstrapped")
+                "member.added" -> addMember(state, event)
+                "member.join.request" -> fail(state, "not_state_event")
+                "rules.set" -> setRules(state, event)
+                "maintenance.adjust" -> adjustMaintenance(state, event)
+                "inflation.set" -> setInflation(state, event)
+                "inflation.clear" -> clearInflation(state, event)
+                "retribution.set" -> setRetribution(state, event)
+                "budget.approve" -> approveBudget(state, event)
+                "job.publish" -> publishJob(state, event)
+                "job.accept" -> acceptJob(state, event)
+                "job.complete" -> completeJob(state, event)
+                "job.confirm" -> confirmJob(state, event)
+                "job.reject" -> rejectJob(state, event)
+                "job.cancel" -> cancelJob(state, event)
+                "payroll.issue" -> issuePayroll(state, event)
+                "fine.create" -> createFine(state, event)
+                "fine.accept" -> acceptFine(state, event)
+                "fine.appeal" -> appealFine(state, event)
+                "fine.appeal.resolve" -> resolveAppeal(state, event)
+                "fine.indulto" -> indultoFine(state, event)
+                "fine.pay" -> payFine(state, event)
+                "payment.request" -> requestPayment(state, event)
+                "payment.cancel" -> cancelPayment(state, event)
+                "payment.gov" -> govPayment(state, event)
+                "payment.bank" -> bankPayment(state, event)
+                "payment.settle" -> settlePayment(state, event)
+                "transfer.request" -> requestTransfer(state, event)
+                "transfer.execute" -> executeTransfer(state, event)
+                "transfer.reject" -> rejectTransfer(state, event)
+                "rate.set" -> setRate(state, event)
+                "cash.move" -> moveCash(state, event)
+                "month.close" -> closeMonth(state, event)
+                "minor.settle" -> settleMinor(state, event)
+                else -> fail(state, "unknown_event")
+            }
+        } catch (ex: Exception) {
+            fail(state, "invalid_event: ${ex.message ?: ex.javaClass.simpleName}")
+        }
+    }
+
+    private fun bootstrap(event: EventInput): ReduceOutcome {
+        val el = event.payload["state"] ?: return fail(null, "missing_state")
+        val st = try {
+            AppJson.decodeFromString<CountryState>(el.toString())
+        } catch (ex: Exception) {
+            return fail(null, "invalid_state_json")
+        }
+        if (st.countryId != event.countryId) return fail(null, "country_mismatch")
+        if (st.members.isEmpty()) return fail(null, "no_members")
+        val author = st.members.firstOrNull { it.deviceId == event.authorDeviceId && it.active }
+            ?: return fail(null, "author_not_member")
+        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(null, "author_not_authority")
+        if (st.members.none { it.role == Roles.GOVERNMENT && it.active }) return fail(null, "no_government")
+        return ok(st)
+    }
+
+    // ---- members ---------------------------------------------------------
+    private fun addMember(s: CountryState, e: EventInput): ReduceOutcome {
+        val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
+        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(s, "forbidden")
+        val mEl = e.payload["member"] ?: return fail(s, "missing_member")
+        val m = try {
+            AppJson.decodeFromString<Member>(mEl.toString())
+        } catch (ex: Exception) {
+            return fail(s, "invalid_member")
+        }
+        if (m.role !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) return fail(s, "invalid_role")
+        if (author.role == Roles.BANK && m.role != Roles.OBSERVER && m.role != Roles.MINOR) return fail(s, "bank_cannot_add_role")
+        if (m.deviceId.isBlank() || m.name.isBlank() || m.sigPubKey.isBlank() || m.encPubKey.isBlank()) return fail(s, "invalid_member_fields")
+        if (s.members.any { it.deviceId == m.deviceId }) return fail(s, "duplicate_device")
+        if (s.members.any { it.sigPubKey == m.sigPubKey || it.encPubKey == m.encPubKey }) return fail(s, "duplicate_key")
+        if (m.role == Roles.GOVERNMENT && s.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) return fail(s, "too_many_government")
+        var nm = m.copy(active = true, settled = false, joinedAt = e.createdAt)
+        if (m.role == Roles.MINOR) {
+            if (m.doc.isBlank() || m.username.isBlank()) return fail(s, "minor_requires_doc_username")
+            if (s.members.any { it.role == Roles.MINOR && it.doc.equals(m.doc, ignoreCase = true) }) return fail(s, "duplicate_doc")
+            if (s.members.any { it.role == Roles.MINOR && it.username.equals(m.username, ignoreCase = true) }) return fail(s, "duplicate_username")
+        } else {
+            nm = nm.copy(doc = "", username = "")
+        }
+        var ns = s.copy(members = s.members + nm)
+        if (nm.role == Roles.MINOR) ns = withAccount(ns, Account(nm.deviceId))
+        ns = addLedger(ns, e, "Nuevo miembro: ${nm.name} (${nm.role})", refId = nm.deviceId)
+        return ok(ns)
+    }
+
+    // ---- government rules ------------------------------------------------
+    private fun setRules(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val tax = e.payload.long("taxBps") ?: return fail(s, "missing_taxBps")
+        val maint = e.payload.long("maintenanceBps") ?: return fail(s, "missing_maintenanceBps")
+        if (tax !in 0..BPS || maint !in 0..BPS || tax + maint > BPS) return fail(s, "invalid_rates")
+        if (s.maintenanceAdjustments.values.any { tax + maint + it > BPS }) return fail(s, "adjustment_exceeds_limit")
+        var ns = s.copy(taxBps = tax, maintenanceBps = maint)
+        ns = addLedger(ns, e, "Reglas: impuesto ${tax / 100.0}%, manutención ${maint / 100.0}%")
+        return ok(ns)
+    }
+
+    private fun adjustMaintenance(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val minorId = e.payload.reqStr("minorId") ?: return fail(s, "missing_minorId")
+        val extra = e.payload.long("extraBps") ?: return fail(s, "missing_extraBps")
+        if (activeMinor(s, minorId) == null) return fail(s, "minor_not_found")
+        if (extra !in 0..BPS) return fail(s, "invalid_extraBps")
+        if (s.taxBps + s.maintenanceBps + extra > BPS) return fail(s, "exceeds_limit")
+        val adj = s.maintenanceAdjustments.toMutableMap()
+        if (extra == 0L) adj.remove(minorId) else adj[minorId] = extra
+        var ns = s.copy(maintenanceAdjustments = adj)
+        ns = addLedger(ns, e, "Ajuste de manutención a $minorId: ${extra / 100.0}%", refId = minorId)
+        return ok(ns)
+    }
+
+    private fun setInflation(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val bps = e.payload.long("bps") ?: return fail(s, "missing_bps")
+        val reason = e.payload.reqStr("reason") ?: return fail(s, "missing_reason")
+        val reviewAt = e.payload.long("reviewAt") ?: 0L
+        if (bps !in 0..BPS) return fail(s, "invalid_bps")
+        var ns = s.copy(inflationBps = bps, inflationReason = reason, inflationReviewAt = reviewAt)
+        ns = addLedger(ns, e, "Inflación fijada en ${bps / 100.0}%: $reason")
+        return ok(ns)
+    }
+
+    private fun clearInflation(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        var ns = s.copy(inflationBps = 0, inflationReason = "", inflationReviewAt = 0)
+        ns = addLedger(ns, e, "Inflación retirada")
+        return ok(ns)
+    }
+
+    private fun setRetribution(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val enabled = e.payload.bool("enabled") ?: return fail(s, "missing_enabled")
+        var ns = s.copy(goodCitizenEnabled = enabled)
+        ns = addLedger(ns, e, if (enabled) "Retribución de buen ciudadano activada" else "Retribución de buen ciudadano desactivada")
+        return ok(ns)
+    }
+
+    private fun approveBudget(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val month = e.payload.reqStr("month") ?: return fail(s, "missing_month")
+        val current = monthKey(e.createdAt, s.timezone)
+        if (month != current) return fail(s, "month_mismatch")
+        if (!Regex("\\d{4}-\\d{2}").matches(month)) return fail(s, "invalid_month")
+        var ns = s.copy(approvedMonth = month)
+        ns = addLedger(ns, e, "Presupuesto aprobado para $month (disponible ${s.budgetAvailableCents})")
+        return ok(ns)
+    }
+
+    // ---- jobs ------------------------------------------------------------
+    private fun publishJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        if (s.jobs.any { it.id == id }) return fail(s, "duplicate_job")
+        val title = e.payload.reqStr("title") ?: return fail(s, "missing_title")
+        val base = e.payload.long("baseCents") ?: return fail(s, "missing_baseCents")
+        if (base <= 0) return fail(s, "invalid_base")
+        val open = e.payload.bool("open") ?: false
+        val plazas = e.payload.int("plazas") ?: 1
+        if (plazas < 1 || plazas > 1000) return fail(s, "invalid_plazas")
+        val deadlineAt = e.payload.long("deadlineAt") ?: 0L
+        val assignee = e.payload.str("assigneeId").takeIf { it.isNotBlank() }
+        if (!open) {
+            if (assignee == null || activeMinor(s, assignee) == null) return fail(s, "invalid_assignee")
+        }
+        val commit = if (open) base * plazas.toLong() else base
+        if (commit < 0) return fail(s, "overflow")
+        if (s.approvedMonth != monthKey(e.createdAt, s.timezone)) return fail(s, "budget_not_approved")
+        if (s.budgetAvailableCents < commit) return fail(s, "insufficient_budget")
+        val job = Job(
+            id = id, title = title, description = e.payload.str("description"),
+            baseCents = base, open = open, assigneeId = if (open) null else assignee,
+            plazas = if (open) plazas else 1, instances = emptyList(), active = true, cancelled = false,
+            createdBy = e.authorDeviceId, createdAt = e.createdAt, deadlineAt = deadlineAt,
+            captureTaxBps = s.taxBps, captureMaintenanceBps = s.maintenanceBps,
+            committedCents = commit
+        )
+        var ns = s.copy(
+            jobs = s.jobs + job,
+            budgetAvailableCents = s.budgetAvailableCents - commit,
+            budgetCommittedCents = s.budgetCommittedCents + commit
+        )
+        if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
+        ns = addLedger(ns, e, "Trabajo publicado: $title (comprometido $commit)", commit, refId = id)
+        return ok(ns)
+    }
+
+    private fun acceptJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        if (!job.active || job.cancelled) return fail(s, "job_inactive")
+        if (job.deadlineAt > 0 && e.createdAt > job.deadlineAt) return fail(s, "job_expired")
+        if (!job.open) {
+            if (job.assigneeId != e.authorDeviceId) return fail(s, "not_assigned")
+            if (job.instances.any { it.minorId == e.authorDeviceId }) return fail(s, "already_has_instance")
+        } else {
+            if (job.instances.any { it.minorId == e.authorDeviceId && it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED) }) {
+                return fail(s, "already_active_instance")
+            }
+            val consumed = job.instances.count { it.status != InstanceStatus.REJECTED }
+            if (consumed >= job.plazas) return fail(s, "no_plazas")
+        }
+        val inst = JobInstance(id = e.eventId, minorId = e.authorDeviceId, status = InstanceStatus.ACCEPTED, acceptedAt = e.createdAt)
+        val nj = job.copy(instances = job.instances + inst)
+        var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })
+        ns = addLedger(ns, e, "Trabajo aceptado: ${job.title}", refId = jobId)
+        return ok(ns)
+    }
+
+    private fun completeJob(s: CountryState, e: EventInput): ReduceOutcome {
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val instId = e.payload.reqStr("instanceId") ?: return fail(s, "missing_instanceId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
+        if (inst.minorId != e.authorDeviceId || activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
+        if (inst.status != InstanceStatus.ACCEPTED) return fail(s, "invalid_status")
+        val ni = inst.copy(status = InstanceStatus.COMPLETED, completedAt = e.createdAt, note = e.payload.str("note"))
+        val nj = job.copy(instances = job.instances.map { if (it.id == instId) ni else it })
+        var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })
+        ns = addLedger(ns, e, "Trabajo completado: ${job.title}", refId = jobId)
+        return ok(ns)
+    }
+
+    private fun confirmJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val instId = e.payload.reqStr("instanceId") ?: return fail(s, "missing_instanceId")
+        val percent = e.payload.int("percent") ?: return fail(s, "missing_percent")
+        if (percent !in 1..100) return fail(s, "invalid_percent")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
+        if (inst.status != InstanceStatus.COMPLETED) return fail(s, "invalid_status")
+        val tax = job.captureTaxBps
+        val extra = s.maintenanceAdjustments[inst.minorId] ?: 0L
+        val maint = min(BPS - tax, job.captureMaintenanceBps + extra).coerceAtLeast(0)
+        val ni = inst.copy(
+            status = InstanceStatus.CONFIRMED, percent = percent,
+            confirmReason = e.payload.str("reason"), confirmedAt = e.createdAt,
+            inflationBps = s.inflationBps, taxBps = tax, maintenanceBps = maint
+        )
+        val nj = job.copy(instances = job.instances.map { if (it.id == instId) ni else it })
+        var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })
+        ns = addLedger(ns, e, "Trabajo confirmado al $percent%: ${job.title}", refId = jobId)
+        return ok(ns)
+    }
+
+    private fun rejectJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val instId = e.payload.reqStr("instanceId") ?: return fail(s, "missing_instanceId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
+        if (inst.status != InstanceStatus.ACCEPTED && inst.status != InstanceStatus.COMPLETED) return fail(s, "invalid_status")
+        val base = job.baseCents
+        val ni = inst.copy(status = InstanceStatus.REJECTED, confirmReason = e.payload.str("reason"))
+        val nj = job.copy(
+            instances = job.instances.map { if (it.id == instId) ni else it },
+            committedCents = max(0, job.committedCents - base)
+        )
+        var ns = s.copy(
+            jobs = s.jobs.map { if (it.id == jobId) nj else it },
+            budgetCommittedCents = max(0, s.budgetCommittedCents - base),
+            budgetAvailableCents = s.budgetAvailableCents + base
+        )
+        ns = addLedger(ns, e, "Trabajo rechazado: ${job.title}", base, refId = jobId)
+        return ok(ns)
+    }
+
+    private fun cancelJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        if (!job.active || job.cancelled) return fail(s, "job_inactive")
+        if (job.instances.any { it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED) }) {
+            return fail(s, "job_has_active_instances")
+        }
+        val release = job.committedCents.coerceAtLeast(0)
+        val nj = job.copy(active = false, cancelled = true, committedCents = 0)
+        var ns = s.copy(
+            jobs = s.jobs.map { if (it.id == jobId) nj else it },
+            budgetCommittedCents = max(0, s.budgetCommittedCents - release),
+            budgetAvailableCents = s.budgetAvailableCents + release
+        )
+        ns = addLedger(ns, e, "Trabajo cancelado: ${job.title}", release, refId = jobId)
+        return ok(ns)
+    }
+
+    private fun issuePayroll(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val instId = e.payload.reqStr("instanceId") ?: return fail(s, "missing_instanceId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
+        if (inst.status != InstanceStatus.CONFIRMED) return fail(s, "invalid_status")
+        val base = job.baseCents
+        val gross = mulDiv3HalfUp(base, inst.percent.toLong(), BPS - inst.inflationBps, 100 * BPS)
+        var tax = mulDivHalfUp(gross, inst.taxBps, BPS)
+        if (tax > gross) tax = gross
+        var maint = mulDivHalfUp(gross, inst.maintenanceBps, BPS)
+        if (tax + maint > gross) maint = gross - tax
+        val free = gross - tax - maint
+
+        var ns = s.copy(
+            budgetCommittedCents = max(0, s.budgetCommittedCents - base),
+            budgetAvailableCents = s.budgetAvailableCents + (base - gross) + tax + maint
+        )
+        val nj = job.copy(
+            instances = job.instances.map {
+                if (it.id == instId) it.copy(
+                    status = InstanceStatus.PAID, issuedAt = e.createdAt,
+                    grossCents = gross, taxCents = tax, maintenanceCents = maint, freeCents = free
+                ) else it
+            },
+            committedCents = max(0, job.committedCents - base)
+        )
+        ns = ns.copy(jobs = ns.jobs.map { if (it.id == jobId) nj else it })
+        val (credited, _) = creditFreeWithDebtRule(ns, inst.minorId, free)
+        ns = credited
+        val month = monthKey(e.createdAt, s.timezone)
+        ns = updateMinorStats(ns, month, inst.minorId) {
+            it.copy(
+                grossCents = it.grossCents + gross, taxCents = it.taxCents + tax,
+                maintenanceCents = it.maintenanceCents + maint, freeCreditedCents = it.freeCreditedCents + free
+            )
+        }
+        if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
+        ns = addLedger(ns, e, "Nómina pagada: ${job.title} (bruto $gross, impuesto $tax, manutención $maint, libre $free)", free, refId = instId)
+        return ok(ns)
+    }
+
+    // ---- fines -----------------------------------------------------------
+    private fun createFine(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        if (s.fines.any { it.id == id }) return fail(s, "duplicate_fine")
+        val minorId = e.payload.reqStr("minorId") ?: return fail(s, "missing_minorId")
+        if (activeMinor(s, minorId) == null) return fail(s, "minor_not_found")
+        val title = e.payload.reqStr("title") ?: return fail(s, "missing_title")
+        val reason = e.payload.reqStr("reason") ?: return fail(s, "missing_reason")
+        val amount = e.payload.long("amountCents") ?: return fail(s, "missing_amountCents")
+        if (amount <= 0) return fail(s, "invalid_amount")
+        val fine = Fine(
+            id = id, minorId = minorId, title = title, amountCents = amount,
+            reason = reason, createdAt = e.createdAt, createdBy = e.authorDeviceId
+        )
+        var ns = s.copy(fines = s.fines + fine)
+        val month = monthKey(e.createdAt, s.timezone)
+        ns = updateMinorStats(ns, month, minorId) { it.copy(finesCreated = it.finesCreated + 1) }
+        ns = addLedger(ns, e, "Multa creada para $minorId: $title ($amount)", amount, refId = id)
+        return ok(ns)
+    }
+
+    private fun acceptFine(s: CountryState, e: EventInput): ReduceOutcome {
+        val fineId = e.payload.reqStr("fineId") ?: return fail(s, "missing_fineId")
+        val fine = s.fines.firstOrNull { it.id == fineId } ?: return fail(s, "fine_not_found")
+        if (!isMinorAuthor(s, e, fine.minorId) || fine.status != FineStatus.PENDING) return fail(s, "forbidden_or_status")
+        val acc = account(s, fine.minorId)
+        val pay = min(fine.amountCents, mulDivHalfUp(acc.freeCents, 80, 100))
+        val debt = fine.amountCents - pay
+        val nf = fine.copy(
+            paidCents = fine.paidCents + pay, debtCents = debt,
+            status = if (debt == 0L) FineStatus.CLOSED else FineStatus.ACCEPTED,
+            resolvedAt = if (debt == 0L) e.createdAt else fine.resolvedAt
+        )
+        var ns = s.copy(
+            fines = s.fines.map { if (it.id == fineId) nf else it },
+            budgetAvailableCents = s.budgetAvailableCents + pay
+        )
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
+        ns = addLedger(ns, e, "Multa aceptada: ${fine.title} (pagado $pay, deuda $debt)", pay, refId = fineId)
+        return ok(ns)
+    }
+
+    private fun appealFine(s: CountryState, e: EventInput): ReduceOutcome {
+        val fineId = e.payload.reqStr("fineId") ?: return fail(s, "missing_fineId")
+        val fine = s.fines.firstOrNull { it.id == fineId } ?: return fail(s, "fine_not_found")
+        if (!isMinorAuthor(s, e, fine.minorId) || fine.status != FineStatus.PENDING) return fail(s, "forbidden_or_status")
+        val cost = mulDivHalfUp(fine.amountCents, s.taxBps, 20_000)
+        val acc = account(s, fine.minorId)
+        if (acc.freeCents < cost) return fail(s, "insufficient_free")
+        val nf = fine.copy(status = FineStatus.APPEAL_PENDING, appealCostCents = cost, appealOpenedAt = e.createdAt)
+        var ns = s.copy(
+            fines = s.fines.map { if (it.id == fineId) nf else it },
+            budgetAvailableCents = s.budgetAvailableCents + cost
+        )
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - cost))
+        ns = addLedger(ns, e, "Apelación abierta: ${fine.title} (costo $cost)", cost, refId = fineId)
+        return ok(ns)
+    }
+
+    private fun resolveAppeal(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val fineId = e.payload.reqStr("fineId") ?: return fail(s, "missing_fineId")
+        val fine = s.fines.firstOrNull { it.id == fineId } ?: return fail(s, "fine_not_found")
+        if (fine.status != FineStatus.APPEAL_PENDING) return fail(s, "not_in_appeal")
+        val outcome = e.payload.reqStr("outcome") ?: return fail(s, "missing_outcome")
+        if (outcome !in listOf("ACCEPT", "REDUCE", "DENY")) return fail(s, "invalid_outcome")
+        val extraBps = if (outcome == "DENY") 9000L else (e.payload.long("extraBps") ?: 0L)
+        if (outcome != "DENY" && extraBps !in 0..8900) return fail(s, "invalid_extraBps")
+        val extra = mulDivHalfUp(fine.amountCents, extraBps, BPS)
+        val acc = account(s, fine.minorId)
+        val pay = min(extra, acc.freeCents)
+        val debt = extra - pay
+        val nf = fine.copy(
+            paidCents = fine.paidCents + pay, debtCents = debt,
+            status = if (debt == 0L) FineStatus.CLOSED else FineStatus.DECIDED,
+            resolution = outcome, resolvedAt = e.createdAt
+        )
+        var ns = s.copy(
+            fines = s.fines.map { if (it.id == fineId) nf else it },
+            budgetAvailableCents = s.budgetAvailableCents + pay
+        )
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
+        ns = addLedger(ns, e, "Apelación resuelta ($outcome): ${fine.title} (cobro $pay, deuda $debt)", pay, refId = fineId)
+        return ok(ns)
+    }
+
+    private fun indultoFine(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val fineId = e.payload.reqStr("fineId") ?: return fail(s, "missing_fineId")
+        val fine = s.fines.firstOrNull { it.id == fineId } ?: return fail(s, "fine_not_found")
+        val full = e.payload.bool("full") ?: return fail(s, "missing_full")
+        val reason = e.payload.str("reason")
+        val nf: Fine = if (full) {
+            fine.copy(debtCents = 0, status = FineStatus.CLOSED, resolution = "INDULTO_TOTAL", resolvedAt = e.createdAt)
+        } else {
+            val newAmount = e.payload.long("newAmountCents") ?: return fail(s, "missing_newAmountCents")
+            if (newAmount <= 0 || newAmount > fine.amountCents) return fail(s, "invalid_newAmount")
+            when (fine.status) {
+                FineStatus.PENDING -> fine.copy(amountCents = newAmount)
+                FineStatus.APPEAL_PENDING -> fine.copy(
+                    amountCents = newAmount, debtCents = 0, status = FineStatus.CLOSED,
+                    resolution = "INDULTO_PARCIAL", resolvedAt = e.createdAt
+                )
+                FineStatus.ACCEPTED, FineStatus.DECIDED -> {
+                    val debt = max(0, newAmount - fine.paidCents)
+                    if (debt == 0L) fine.copy(
+                        amountCents = newAmount, debtCents = 0, status = FineStatus.CLOSED,
+                        resolution = "INDULTO_PARCIAL", resolvedAt = e.createdAt
+                    ) else fine.copy(amountCents = newAmount, debtCents = debt)
+                }
+                else -> return fail(s, "fine_already_closed")
+            }
+        }
+        var ns = s.copy(fines = s.fines.map { if (it.id == fineId) nf else it })
+        ns = addLedger(ns, e, "Indulto ${if (full) "total" else "parcial"}: ${fine.title} ${if (reason.isNotBlank()) "($reason)" else ""}", refId = fineId)
+        return ok(ns)
+    }
+
+    private fun payFine(s: CountryState, e: EventInput): ReduceOutcome {
+        val fineId = e.payload.reqStr("fineId") ?: return fail(s, "missing_fineId")
+        val fine = s.fines.firstOrNull { it.id == fineId } ?: return fail(s, "fine_not_found")
+        if (!isMinorAuthor(s, e, fine.minorId)) return fail(s, "forbidden")
+        if (fine.debtCents <= 0) return fail(s, "no_debt")
+        val wanted = e.payload.long("amountCents") ?: return fail(s, "missing_amountCents")
+        if (wanted <= 0) return fail(s, "invalid_amount")
+        val acc = account(s, fine.minorId)
+        val pay = min(wanted, min(fine.debtCents, acc.freeCents))
+        if (pay <= 0) return fail(s, "insufficient_free")
+        val newDebt = fine.debtCents - pay
+        val nf = fine.copy(
+            debtCents = newDebt, paidCents = fine.paidCents + pay,
+            status = if (newDebt == 0L) FineStatus.CLOSED else fine.status,
+            resolvedAt = if (newDebt == 0L) e.createdAt else fine.resolvedAt
+        )
+        var ns = s.copy(
+            fines = s.fines.map { if (it.id == fineId) nf else it },
+            budgetAvailableCents = s.budgetAvailableCents + pay
+        )
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
+        ns = addLedger(ns, e, "Pago voluntario de multa: ${fine.title} ($pay)", pay, refId = fineId)
+        return ok(ns)
+    }
+
+    // ---- payment requests ------------------------------------------------
+    private fun requestPayment(s: CountryState, e: EventInput): ReduceOutcome {
+        if (activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        if (s.paymentRequests.any { it.id == id }) return fail(s, "duplicate_request")
+        val amount = e.payload.long("amountCents") ?: return fail(s, "missing_amountCents")
+        if (amount <= 0) return fail(s, "invalid_amount")
+        val method = e.payload.reqStr("method") ?: return fail(s, "missing_method")
+        val concept = e.payload.reqStr("concept") ?: return fail(s, "missing_concept")
+        if (s.paymentMethods.isNotEmpty() && s.paymentMethods.none { it.name == method && it.active }) return fail(s, "inactive_method")
+        if (hasBlockingFine(s, e.authorDeviceId)) return fail(s, "blocking_fine")
+        val acc = account(s, e.authorDeviceId)
+        if (acc.freeCents < amount) return fail(s, "insufficient_free")
+        val req = PaymentRequest(
+            id = id, minorId = e.authorDeviceId, amountCents = amount, method = method,
+            concept = concept, details = e.payload.str("details"), status = PaymentStatus.REQUESTED,
+            createdAt = e.createdAt
+        )
+        var ns = s.copy(paymentRequests = s.paymentRequests + req)
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - amount, reservedCents = acc.reservedCents + amount))
+        ns = addLedger(ns, e, "Solicitud de pago creada: $concept ($amount reservado)", amount, refId = id)
+        return ok(ns)
+    }
+
+    private fun cancelPayment(s: CountryState, e: EventInput): ReduceOutcome {
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
+        if (req.minorId != e.authorDeviceId || activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
+        if (req.status !in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY)) return fail(s, "invalid_status")
+        val acc = account(s, req.minorId)
+        val nr = req.copy(status = PaymentStatus.CANCELLED)
+        var ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+        ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
+        ns = addLedger(ns, e, "Solicitud de pago cancelada: ${req.concept}", req.amountCents, refId = id)
+        return ok(ns)
+    }
+
+    private fun govPayment(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
+        if (req.status != PaymentStatus.REQUESTED) return fail(s, "invalid_status")
+        val approve = e.payload.bool("approve") ?: return fail(s, "missing_approve")
+        val reason = e.payload.str("reason")
+        var ns: CountryState
+        if (approve) {
+            val nr = req.copy(status = PaymentStatus.GOV_APPROVED, govBy = e.authorDeviceId, govReason = reason)
+            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+            ns = addLedger(ns, e, "Solicitud aprobada por Gobierno: ${req.concept}", req.amountCents, refId = id)
+        } else {
+            val nr = req.copy(status = PaymentStatus.REJECTED, govBy = e.authorDeviceId, govReason = reason)
+            val acc = account(s, req.minorId)
+            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+            ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
+            ns = addLedger(ns, e, "Solicitud rechazada por Gobierno: ${req.concept} $reason", req.amountCents, refId = id)
+        }
+        return ok(ns)
+    }
+
+    private fun bankPayment(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
+        if (req.status != PaymentStatus.GOV_APPROVED) return fail(s, "invalid_status")
+        val approve = e.payload.bool("approve") ?: return fail(s, "missing_approve")
+        val reason = e.payload.str("reason")
+        var ns: CountryState
+        if (approve) {
+            val nr = req.copy(status = PaymentStatus.READY, bankBy = e.authorDeviceId, bankReason = reason)
+            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+            ns = addLedger(ns, e, "Solicitud validada por Banco: ${req.concept}", req.amountCents, refId = id)
+        } else {
+            val nr = req.copy(status = PaymentStatus.REJECTED, bankBy = e.authorDeviceId, bankReason = reason)
+            val acc = account(s, req.minorId)
+            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+            ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
+            ns = addLedger(ns, e, "Solicitud bloqueada por Banco: ${req.concept} $reason", req.amountCents, refId = id)
+        }
+        return ok(ns)
+    }
+
+    private fun settlePayment(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
+        if (req.status != PaymentStatus.READY) return fail(s, "invalid_status")
+        if (hasBlockingFine(s, req.minorId)) return fail(s, "blocking_fine")
+        val outcome = e.payload.reqStr("outcome") ?: return fail(s, "missing_outcome")
+        if (outcome != "PAID" && outcome != "FAILED") return fail(s, "invalid_outcome")
+        val reference = e.payload.str("reference")
+        val acc = account(s, req.minorId)
+        if (outcome == "FAILED") {
+            val nr = req.copy(status = PaymentStatus.FAILED, settledBy = e.authorDeviceId, reference = reference)
+            var ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
+            ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
+            ns = addLedger(ns, e, "Pago fallido: ${req.concept}", req.amountCents, refId = id)
+            return ok(ns)
+        }
+        val rate = effectiveRatePpm(s, e.createdAt)
+        val real = mulDivHalfUp(req.amountCents, PPM, rate)
+        if (real > s.cajaCents) return fail(s, "insufficient_cash")
+        val nr = req.copy(
+            status = PaymentStatus.PAID, settledBy = e.authorDeviceId, reference = reference,
+            rateUsedPpm = rate, realAmountCents = real
+        )
+        var ns = s.copy(
+            paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it },
+            cajaCents = s.cajaCents - real
+        )
+        ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents)))
+        if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
+        ns = addLedger(ns, e, "Pago externo registrado: ${req.concept} (${req.amountCents} = $real real, tasa $rate)", real, "REAL:${s.currency}", refId = id)
+        return ok(ns)
+    }
+
+    // ---- transfers -------------------------------------------------------
+    private fun requestTransfer(s: CountryState, e: EventInput): ReduceOutcome {
+        if (activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        if (s.transfers.any { it.id == id }) return fail(s, "duplicate_transfer")
+        val toId = e.payload.reqStr("toId") ?: return fail(s, "missing_toId")
+        if (toId == e.authorDeviceId) return fail(s, "self_transfer")
+        if (activeMinor(s, toId) == null) return fail(s, "recipient_not_minor")
+        val amount = e.payload.long("amountCents") ?: return fail(s, "missing_amountCents")
+        if (amount <= 0) return fail(s, "invalid_amount")
+        if (hasBlockingFine(s, e.authorDeviceId)) return fail(s, "blocking_fine")
+        val acc = account(s, e.authorDeviceId)
+        if (acc.freeCents < amount) return fail(s, "insufficient_free")
+        val tr = Transfer(id = id, fromId = e.authorDeviceId, toId = toId, amountCents = amount, status = "REQUESTED", createdAt = e.createdAt)
+        var ns = s.copy(transfers = s.transfers + tr)
+        ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - amount, reservedCents = acc.reservedCents + amount))
+        ns = addLedger(ns, e, "Transferencia solicitada: $amount a $toId", amount, refId = id)
+        return ok(ns)
+    }
+
+    private fun executeTransfer(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val tr = s.transfers.firstOrNull { it.id == id } ?: return fail(s, "transfer_not_found")
+        if (tr.status != "REQUESTED") return fail(s, "invalid_status")
+        val fromAcc = account(s, tr.fromId)
+        val failureReason = when {
+            activeMinor(s, tr.fromId) == null -> "sender_inactive"
+            activeMinor(s, tr.toId) == null -> "recipient_inactive"
+            hasBlockingFine(s, tr.fromId) -> "blocking_fine"
+            fromAcc.reservedCents < tr.amountCents -> "reserved_mismatch"
+            else -> null
+        }
+        if (failureReason != null) {
+            var ns = s.copy(transfers = s.transfers.map { if (it.id == id) tr.copy(status = "REJECTED", reason = failureReason) else it })
+            ns = withAccount(ns, fromAcc.copy(reservedCents = max(0, fromAcc.reservedCents - tr.amountCents), freeCents = fromAcc.freeCents + tr.amountCents))
+            ns = addLedger(ns, e, "Transferencia rechazada: $failureReason", tr.amountCents, refId = id)
+            return ok(ns)
+        }
+        var ns = s.copy(transfers = s.transfers.map { if (it.id == id) tr.copy(status = "DONE", executedAt = e.createdAt) else it })
+        ns = withAccount(ns, fromAcc.copy(reservedCents = fromAcc.reservedCents - tr.amountCents))
+        val (credited, applied) = creditFreeWithDebtRule(ns, tr.toId, tr.amountCents)
+        ns = credited
+        ns = addLedger(ns, e, "Transferencia completada: ${tr.amountCents} de ${tr.fromId} a ${tr.toId} (deuda cobrada $applied)", tr.amountCents, refId = id)
+        return ok(ns)
+    }
+
+    private fun rejectTransfer(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
+        val tr = s.transfers.firstOrNull { it.id == id } ?: return fail(s, "transfer_not_found")
+        if (tr.status != "REQUESTED") return fail(s, "invalid_status")
+        val acc = account(s, tr.fromId)
+        var ns = s.copy(transfers = s.transfers.map { if (it.id == id) tr.copy(status = "REJECTED", reason = e.payload.str("reason")) else it })
+        ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - tr.amountCents), freeCents = acc.freeCents + tr.amountCents))
+        ns = addLedger(ns, e, "Transferencia rechazada: ${e.payload.str("reason")}", tr.amountCents, refId = id)
+        return ok(ns)
+    }
+
+    // ---- bank: rate and cash --------------------------------------------
+    private fun setRate(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val rate = e.payload.long("ratePpm") ?: return fail(s, "missing_ratePpm")
+        val reason = e.payload.reqStr("reason") ?: return fail(s, "missing_reason")
+        if (rate <= 0 || rate > 1_000_000_000_000L) return fail(s, "invalid_rate")
+        if (!coverageOk(s, rate)) return fail(s, "coverage_below_100")
+        // Materialize any already-effective pending rate before replacing it,
+        // otherwise the old base rate would silently come back.
+        val baseRate = effectiveRatePpm(s, e.createdAt)
+        val pr = PendingRate(ratePpm = rate, effectiveAt = e.createdAt + DAY_MS, announcedAt = e.createdAt, reason = reason)
+        var ns = s.copy(ratePpm = baseRate, pendingRate = pr)
+        ns = addLedger(ns, e, "Tasa anunciada: $rate (vigente en 24 h): $reason")
+        return ok(ns)
+    }
+
+    private fun moveCash(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val dir = e.payload.reqStr("direction") ?: return fail(s, "missing_direction")
+        if (dir != "IN" && dir != "OUT") return fail(s, "invalid_direction")
+        val amount = e.payload.long("amountCents") ?: return fail(s, "missing_amountCents")
+        if (amount <= 0) return fail(s, "invalid_amount")
+        val reason = e.payload.reqStr("reason") ?: return fail(s, "missing_reason")
+        val rate = effectiveRatePpm(s, e.createdAt)
+        val country = realToCountryCents(amount, rate)
+        var ns: CountryState
+        if (dir == "IN") {
+            ns = s.copy(
+                cajaCents = s.cajaCents + amount,
+                budgetAvailableCents = s.budgetAvailableCents + country
+            )
+            ns = addLedger(ns, e, "Ingreso de caja real: $reason", amount, "REAL:${s.currency}")
+        } else {
+            if (s.cajaCents < amount) return fail(s, "insufficient_cash")
+            if (s.budgetAvailableCents < country) return fail(s, "insufficient_budget")
+            ns = s.copy(
+                cajaCents = s.cajaCents - amount,
+                budgetAvailableCents = s.budgetAvailableCents - country
+            )
+            if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
+            ns = addLedger(ns, e, "Retiro de caja real: $reason", amount, "REAL:${s.currency}")
+        }
+        return ok(ns)
+    }
+
+    // ---- monthly close ---------------------------------------------------
+    private fun closeMonth(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val month = e.payload.reqStr("month") ?: return fail(s, "missing_month")
+        if (!Regex("\\d{4}-\\d{2}").matches(month)) return fail(s, "invalid_month")
+        try {
+            YearMonth.parse(month)
+        } catch (ex: Exception) {
+            return fail(s, "invalid_month")
+        }
+        val current = monthKey(e.createdAt, s.timezone)
+        if (month >= current) return fail(s, "month_not_past")
+        if (s.lastClosedMonth.isNotEmpty() && month <= s.lastClosedMonth) return fail(s, "month_already_closed")
+        val tr = tracker(s, month)
+        val ids = (s.members.filter { it.role == Roles.MINOR && (it.active || tr.perMinor.containsKey(it.deviceId)) }.map { it.deviceId } +
+            tr.perMinor.keys).distinct().sorted()
+        var ns = s
+        var totalRet = 0L
+        val summaries = mutableListOf<MinorMonthSummary>()
+        for (id in ids) {
+            val m = s.members.firstOrNull { it.deviceId == id }
+            val stats = tr.perMinor[id] ?: MinorMonthStats()
+            val debtAtClose = totalDebtCents(s, id)
+            var ret = 0L
+            if (ns.goodCitizenEnabled && stats.finesCreated == 0 && debtAtClose == 0L && stats.taxCents > 0 && ns.cajaCents > 0 && ns.budgetAvailableCents > 0) {
+                ret = min(mulDivHalfUp(stats.taxCents, 10, 100), ns.budgetAvailableCents)
+                if (ret > 0) {
+                    ns = ns.copy(budgetAvailableCents = ns.budgetAvailableCents - ret)
+                    val acc = account(ns, id)
+                    ns = withAccount(ns, acc.copy(freeCents = acc.freeCents + ret))
+                    val ntr = tracker(ns, month)
+                    val per = ntr.perMinor.toMutableMap()
+                    per[id] = (per[id] ?: MinorMonthStats()).copy(retributionCents = (per[id]?.retributionCents ?: 0L) + ret)
+                    ns = withTracker(ns, month, ntr.copy(perMinor = per))
+                    totalRet += ret
+                }
+            }
+            summaries += MinorMonthSummary(
+                deviceId = id, name = m?.name ?: id,
+                grossCents = stats.grossCents, taxCents = stats.taxCents,
+                maintenanceCents = stats.maintenanceCents, freeCreditedCents = stats.freeCreditedCents,
+                finesCreated = stats.finesCreated, debtAtCloseCents = debtAtClose, retributionCents = ret
+            )
+        }
+        val summary = MonthSummary(month = month, closedAt = e.createdAt, closedBy = e.authorDeviceId, perMinor = summaries, retributionPaidCents = totalRet)
+        ns = ns.copy(
+            monthlySummaries = ns.monthlySummaries.filter { it.month != month } + summary,
+            lastClosedMonth = month
+        )
+        ns = addLedger(ns, e, "Cierre mensual $month" + if (totalRet > 0) " (retribución $totalRet)" else "", totalRet, refId = month)
+        return ok(ns)
+    }
+
+    // ---- adulthood settlement -------------------------------------------
+    private fun settleMinor(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val minorId = e.payload.reqStr("minorId") ?: return fail(s, "missing_minorId")
+        val m = activeMinor(s, minorId) ?: return fail(s, "minor_not_found")
+        val acc = account(s, minorId)
+        if (acc.reservedCents > 0) return fail(s, "has_reserved")
+        if (s.paymentRequests.any { it.minorId == minorId && it.status in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY) }) return fail(s, "has_pending_payment")
+        if (s.transfers.any { it.fromId == minorId && it.status == "REQUESTED" }) return fail(s, "has_pending_transfer")
+
+        var free = acc.freeCents
+        val debt = totalDebtCents(s, minorId)
+        val payDebts = min(free, debt)
+        val (finesAfterDebt, applied) = applyDebtPayment(s.fines, minorId, payDebts)
+        free -= applied
+        var fines = finesAfterDebt
+        // Forgive any remaining debt.
+        fines = fines.map { f ->
+            if (f.minorId == minorId && f.debtCents > 0) f.copy(
+                debtCents = 0, status = FineStatus.CLOSED,
+                resolution = "MAYORIA_EDAD_PERDONADA", resolvedAt = e.createdAt
+            ) else f
+        }
+        val rate = effectiveRatePpm(s, e.createdAt)
+        val real = countryToRealCentsFloor(free, rate)
+        if (real > s.cajaCents) return fail(s, "insufficient_cash")
+        var ns = s.copy(
+            fines = fines,
+            budgetAvailableCents = s.budgetAvailableCents + applied,
+            cajaCents = s.cajaCents - real,
+            members = s.members.map { if (it.deviceId == minorId) m.copy(settled = true) else it }
+        )
+        ns = withAccount(ns, acc.copy(freeCents = 0, reservedCents = 0))
+        if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
+        ns = addLedger(ns, e, "Mayoría de edad: $minorId (deudas cobradas $applied, saldo pagado $real real, deuda restante perdonada)", real, "REAL:${s.currency}", refId = minorId)
+        return ok(ns)
+    }
+}

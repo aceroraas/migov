@@ -1,0 +1,52 @@
+services:
+  relay:
+    build:
+      context: ../backend
+    image: migov-relay:local
+    container_name: migov-relay
+    restart: unless-stopped
+    environment:
+      LISTEN_ADDR: ":8090"
+      DB_PATH: "/data/relay.db"
+      MESSAGE_TTL_DAYS: "30"
+      MAX_DEVICES_PER_COUNTRY: "32"
+      MAX_PENDING_PER_DEVICE: "2000"
+      MAX_PENDING_PER_COUNTRY: "20000"
+      MAX_BODY_BYTES: "524288"
+      MAX_PAYLOAD_BYTES: "163840"
+      RATE_GENERAL_PER_MIN: "600"
+      RATE_WRITE_PER_MIN: "90"
+      RATE_INBOX_PER_MIN: "120"
+      RATE_REGISTER_PER_MIN: "12"
+      GLOBAL_CONCURRENCY: "128"
+    volumes:
+      - migov_data:/data
+    networks:
+      - default
+      - infra
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          memory: 64M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  migov_data:
+
+networks:
+  infra:
+    external: true
+    name: infra_default

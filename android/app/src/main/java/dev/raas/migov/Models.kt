@@ -1,0 +1,254 @@
+package dev.raas.migov
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+object Roles {
+    const val GOVERNMENT = "GOVERNMENT"
+    const val BANK = "BANK"
+    const val OBSERVER = "OBSERVER"
+    const val MINOR = "MINOR"
+}
+
+object FineStatus {
+    const val PENDING = "PENDING"
+    const val APPEAL_PENDING = "APPEAL_PENDING"
+    const val ACCEPTED = "ACCEPTED"
+    const val DECIDED = "DECIDED"
+    const val CLOSED = "CLOSED"
+}
+
+object InstanceStatus {
+    const val ACCEPTED = "ACCEPTED"
+    const val COMPLETED = "COMPLETED"
+    const val CONFIRMED = "CONFIRMED"
+    const val PAID = "PAID"
+    const val REJECTED = "REJECTED"
+}
+
+object PaymentStatus {
+    const val REQUESTED = "REQUESTED"
+    const val GOV_APPROVED = "GOV_APPROVED"
+    const val READY = "READY"
+    const val PAID = "PAID"
+    const val REJECTED = "REJECTED"
+    const val BLOCKED = "BLOCKED"
+    const val CANCELLED = "CANCELLED"
+    const val FAILED = "FAILED"
+}
+
+@Serializable
+data class Member(
+    val deviceId: String,
+    val name: String,
+    val role: String,
+    val sigPubKey: String,
+    val encPubKey: String,
+    val username: String = "",
+    val birthDate: String = "",
+    val doc: String = "",
+    val avatar: String = "",
+    val joinedAt: Long = 0,
+    val active: Boolean = true,
+    val settled: Boolean = false
+)
+
+@Serializable
+data class JobInstance(
+    val id: String,
+    val minorId: String,
+    val status: String = InstanceStatus.ACCEPTED,
+    val note: String = "",
+    val percent: Int = 0,
+    val confirmReason: String = "",
+    val acceptedAt: Long = 0,
+    val completedAt: Long = 0,
+    val confirmedAt: Long = 0,
+    val issuedAt: Long = 0,
+    val inflationBps: Long = 0,
+    val taxBps: Long = 0,
+    val maintenanceBps: Long = 0,
+    val grossCents: Long = 0,
+    val taxCents: Long = 0,
+    val maintenanceCents: Long = 0,
+    val freeCents: Long = 0
+)
+
+@Serializable
+data class Job(
+    val id: String,
+    val title: String,
+    val description: String = "",
+    val baseCents: Long,
+    val open: Boolean = false,
+    val assigneeId: String? = null,
+    val plazas: Int = 1,
+    val instances: List<JobInstance> = emptyList(),
+    val active: Boolean = true,
+    val cancelled: Boolean = false,
+    val createdBy: String,
+    val createdAt: Long,
+    val deadlineAt: Long = 0,
+    val captureTaxBps: Long = 0,
+    val captureMaintenanceBps: Long = 0,
+    val committedCents: Long = 0
+)
+
+@Serializable
+data class Account(val deviceId: String, val freeCents: Long = 0, val reservedCents: Long = 0)
+
+@Serializable
+data class Fine(
+    val id: String,
+    val minorId: String,
+    val title: String,
+    val amountCents: Long,
+    val reason: String = "",
+    val createdAt: Long = 0,
+    val createdBy: String = "",
+    val status: String = FineStatus.PENDING,
+    val paidCents: Long = 0,
+    val debtCents: Long = 0,
+    val appealCostCents: Long = 0,
+    val appealOpenedAt: Long = 0,
+    val resolution: String = "",
+    val resolvedAt: Long = 0
+)
+
+@Serializable
+data class PaymentRequest(
+    val id: String,
+    val minorId: String,
+    val amountCents: Long,
+    val method: String,
+    val concept: String,
+    val details: String = "",
+    val status: String = PaymentStatus.REQUESTED,
+    val createdAt: Long = 0,
+    val govBy: String = "",
+    val govReason: String = "",
+    val bankBy: String = "",
+    val bankReason: String = "",
+    val settledBy: String = "",
+    val rateUsedPpm: Long = 0,
+    val realAmountCents: Long = 0,
+    val reference: String = ""
+)
+
+@Serializable
+data class Transfer(
+    val id: String,
+    val fromId: String,
+    val toId: String,
+    val amountCents: Long,
+    val status: String = "REQUESTED",
+    val createdAt: Long = 0,
+    val executedAt: Long = 0,
+    val reason: String = ""
+)
+
+@Serializable
+data class PaymentMethod(val name: String, val active: Boolean = true)
+
+@Serializable
+data class PendingRate(
+    val ratePpm: Long,
+    val effectiveAt: Long,
+    val announcedAt: Long,
+    val reason: String = ""
+)
+
+@Serializable
+data class MinorMonthStats(
+    val grossCents: Long = 0,
+    val taxCents: Long = 0,
+    val maintenanceCents: Long = 0,
+    val freeCreditedCents: Long = 0,
+    val finesCreated: Int = 0,
+    val retributionCents: Long = 0
+)
+
+@Serializable
+data class MonthTracker(
+    val month: String,
+    val perMinor: Map<String, MinorMonthStats> = emptyMap()
+)
+
+@Serializable
+data class MinorMonthSummary(
+    val deviceId: String,
+    val name: String,
+    val grossCents: Long,
+    val taxCents: Long,
+    val maintenanceCents: Long,
+    val freeCreditedCents: Long,
+    val finesCreated: Int,
+    val debtAtCloseCents: Long,
+    val retributionCents: Long
+)
+
+@Serializable
+data class MonthSummary(
+    val month: String,
+    val closedAt: Long,
+    val closedBy: String,
+    val perMinor: List<MinorMonthSummary>,
+    val retributionPaidCents: Long = 0
+)
+
+@Serializable
+data class LedgerEntry(
+    val id: String,
+    val at: Long,
+    val type: String,
+    val description: String,
+    val amountCents: Long = 0,
+    val currency: String = "",
+    val actorId: String = "",
+    val refId: String = ""
+)
+
+@Serializable
+data class CountryState(
+    val schemaVersion: Int = 1,
+    val countryId: String,
+    val name: String,
+    val currency: String = "BRL",
+    val timezone: String = "America/Sao_Paulo",
+    val createdAt: Long = 0,
+    val createdBy: String = "",
+    val members: List<Member> = emptyList(),
+    val accounts: Map<String, Account> = emptyMap(),
+    val cajaCents: Long = 0,
+    val budgetAvailableCents: Long = 0,
+    val budgetCommittedCents: Long = 0,
+    val approvedMonth: String = "",
+    val ratePpm: Long = 1_000_000,
+    val pendingRate: PendingRate? = null,
+    val taxBps: Long = 1000,
+    val maintenanceBps: Long = 0,
+    val maintenanceAdjustments: Map<String, Long> = emptyMap(),
+    val inflationBps: Long = 0,
+    val inflationReason: String = "",
+    val inflationReviewAt: Long = 0,
+    val goodCitizenEnabled: Boolean = false,
+    val paymentMethods: List<PaymentMethod> = listOf(PaymentMethod("Pix")),
+    val jobs: List<Job> = emptyList(),
+    val fines: List<Fine> = emptyList(),
+    val paymentRequests: List<PaymentRequest> = emptyList(),
+    val transfers: List<Transfer> = emptyList(),
+    val monthTrackers: Map<String, MonthTracker> = emptyMap(),
+    val lastClosedMonth: String = "",
+    val monthlySummaries: List<MonthSummary> = emptyList(),
+    val ledger: List<LedgerEntry> = emptyList()
+)
+
+@Serializable
+data class EventInput(
+    val eventId: String,
+    val countryId: String,
+    val authorDeviceId: String,
+    val createdAt: Long,
+    val type: String,
+    val payload: JsonObject
+)

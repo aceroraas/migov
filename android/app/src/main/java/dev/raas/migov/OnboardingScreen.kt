@@ -179,11 +179,12 @@ fun OnboardingScreen(ui: UiState, repo: Repository, lang: String) {
 
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
         when (screen) {
-            "welcome" -> WelcomeScreen(lang, repo) { screen = "profile" }
+            "welcome" -> WelcomeScreen(lang, repo, onAccess = { screen = "profile" }, onRecover = { screen = "recover" })
             "profile" -> ProfilePickerScreen(lang, repo, onBack = { screen = "welcome" }) { chosen ->
                 profile = chosen
                 screen = if (chosen == "gov") "government" else "join"
             }
+            "recover" -> RecoveryFlow(ui = ui, repo = repo, lang = lang, onBack = { screen = "welcome" })
             "government" -> GovernmentChoiceScreen(
                 lang = lang,
                 repo = repo,
@@ -204,7 +205,7 @@ fun OnboardingScreen(ui: UiState, repo: Repository, lang: String) {
 }
 
 @Composable
-private fun WelcomeScreen(lang: String, repo: Repository, onAccess: () -> Unit) {
+private fun WelcomeScreen(lang: String, repo: Repository, onAccess: () -> Unit, onRecover: () -> Unit) {
     Column(
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -230,6 +231,184 @@ private fun WelcomeScreen(lang: String, repo: Repository, onAccess: () -> Unit) 
         )
         Spacer(Modifier.weight(1f))
         PrimaryButton(t(lang, "Acceder", "Acessar"), onClick = onAccess)
+        Spacer(Modifier.height(6.dp))
+        TextButton(onClick = onRecover) {
+            Text(t(lang, "¿Perdiste el acceso? Recuperar cuenta", "Perdeu o acesso? Recuperar conta"))
+        }
+    }
+}
+
+@Composable
+private fun RecoveryFlow(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    var step by rememberSaveable { mutableStateOf(0) }
+    var method by rememberSaveable { mutableStateOf("qr") }
+    var grantText by rememberSaveable { mutableStateOf("") }
+    var errorKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var pin by rememberSaveable { mutableStateOf("") }
+    var pin2 by rememberSaveable { mutableStateOf("") }
+    var submitting by rememberSaveable { mutableStateOf(false) }
+    val grant = remember(grantText) { decodeRecoveryGrant(grantText) }
+
+    LaunchedEffect(ui.flash) {
+        if (ui.flash != null && !ui.flashOk) submitting = false
+    }
+    BackHandler(enabled = step > 0) { step -= 1 }
+
+    fun acceptGrant(text: String) {
+        val g = decodeRecoveryGrant(text)
+        errorKey = when {
+            g == null -> "invalid_recovery"
+            g.expiresAt in 1..System.currentTimeMillis() -> "recovery_expired"
+            else -> null
+        }
+        if (g != null && errorKey == null) {
+            grantText = text.trim()
+            step = 1
+        }
+    }
+
+    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.let { acceptGrant(it) }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .systemBarsPadding()
+            .imePadding()
+            .padding(24.dp)
+            .verticalScroll(rememberScrollState())
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { if (step == 0) onBack() else step -= 1 }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = t(lang, "Atrás", "Voltar"))
+            }
+            Spacer(Modifier.weight(1f))
+            LanguageSwitch(lang, repo)
+        }
+
+        if (step == 0) {
+            Spacer(Modifier.height(8.dp))
+            HeroIcon(Icons.Default.QrCodeScanner)
+            Spacer(Modifier.height(18.dp))
+            Text(
+                t(lang, "Recuperar cuenta", "Recuperar conta"),
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                t(
+                    lang,
+                    "Pide a Gobierno o Banco un código de recuperación (dura 24 h y sirve una vez). Luego tus datos se descargan solos en este dispositivo.",
+                    "Peça a Governo ou Banco um código de recuperação (dura 24 h e serve uma vez). Depois seus dados baixam sozinhos neste aparelho."
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(20.dp))
+            SegmentedToggle(
+                options = listOf("qr" to "QR", "code" to t(lang, "Código", "Código")),
+                selected = method,
+                onSelect = { method = it; errorKey = null }
+            )
+            Spacer(Modifier.height(20.dp))
+            if (method == "qr") {
+                Text(
+                    t(lang, "Apunta la cámara al QR de recuperación.", "Aponte a câmera para o QR de recuperação."),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(14.dp))
+                PrimaryButton(
+                    t(lang, "Escanear QR", "Escanear QR"),
+                    onClick = {
+                        val opts = ScanOptions()
+                            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            .setPrompt(t(lang, "Escanea el QR de recuperación", "Escaneie o QR de recuperação"))
+                            .setBeepEnabled(false)
+                            .setOrientationLocked(false)
+                        scanLauncher.launch(opts)
+                    }
+                )
+            } else {
+                Field(
+                    t(lang, "Pega el código de recuperación", "Cole o código de recuperação"),
+                    grantText,
+                    { grantText = it; errorKey = null },
+                    singleLine = false
+                )
+                Spacer(Modifier.height(8.dp))
+                PrimaryButton(
+                    t(lang, "Continuar", "Continuar"),
+                    enabled = grantText.isNotBlank(),
+                    onClick = { acceptGrant(grantText) }
+                )
+            }
+            if (errorKey != null) {
+                Spacer(Modifier.height(10.dp))
+                ErrorLine(errorText(lang, errorKey!!))
+            }
+        } else {
+            val g = grant
+            Spacer(Modifier.height(8.dp))
+            HeroIcon(Icons.Default.Lock)
+            Spacer(Modifier.height(18.dp))
+            Text(
+                t(lang, "Crea un PIN nuevo", "Crie um PIN novo"),
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold
+            )
+            if (g != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    t(
+                        lang,
+                        "Cuenta: ${g.memberName} · ${roleName(lang, g.memberRole)} · código de ${g.inviterName}",
+                        "Conta: ${g.memberName} · ${roleName(lang, g.memberRole)} · código de ${g.inviterName}"
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                t(lang, "4 dígitos para entrar a tu perfil en este dispositivo.", "4 dígitos para entrar no seu perfil neste aparelho."),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(16.dp))
+            PinField(t(lang, "PIN", "PIN"), pin, { pin = it; errorKey = null })
+            PinField(t(lang, "Repetir PIN", "Repetir PIN"), pin2, { pin2 = it; errorKey = null })
+            Spacer(Modifier.height(6.dp))
+            NoticeTip(
+                t(
+                    lang,
+                    "Conservas tu rol, saldos, multas e historial. El dispositivo anterior pierde el acceso en cuanto se confirme; los datos se descargan automáticamente.",
+                    "Você mantém seu papel, saldos, multas e histórico. O aparelho anterior perde o acesso assim que confirmado; os dados baixam automaticamente."
+                )
+            )
+            if (errorKey != null) {
+                Spacer(Modifier.height(8.dp))
+                ErrorLine(errorText(lang, errorKey!!))
+            } else if (ui.flash != null && !ui.flashOk) {
+                Spacer(Modifier.height(8.dp))
+                ErrorLine(errorText(lang, ui.flash!!))
+            }
+            Spacer(Modifier.height(16.dp))
+            PrimaryButton(
+                t(lang, "Recuperar mi cuenta", "Recuperar minha conta"),
+                enabled = pin.length == 4 && pin2.length == 4 && !submitting && g != null,
+                onClick = {
+                    val err = pinStepError(pin, pin2, lang)
+                    if (err != null) {
+                        errorKey = if (pin != pin2) "pin_mismatch" else "invalid_pin"
+                    } else if (g != null) {
+                        submitting = true
+                        repo.joinWithRecovery(grantText, pin)
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -717,6 +896,7 @@ private fun JoinFlow(ui: UiState, repo: Repository, lang: String, profile: Strin
 @Composable
 fun WaitingJoinScreen(ui: UiState, repo: Repository, lang: String) {
     val id = ui.identity
+    val recovering = ui.data.pendingMode == "RECOVER"
     var confirmReset by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
         Column(
@@ -748,21 +928,42 @@ fun WaitingJoinScreen(ui: UiState, repo: Repository, lang: String) {
             }
             Spacer(Modifier.height(20.dp))
             Text(
-                t(lang, "Solicitud enviada", "Pedido enviado"),
+                if (recovering) t(lang, "Recuperando tu cuenta", "Recuperando sua conta") else t(lang, "Solicitud enviada", "Pedido enviado"),
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                t(
-                    lang,
-                    "Tu perfil está listo. Avisamos a quien te invitó para que te active.",
-                    "Seu perfil está pronto. Avisamos quem te convidou para ativar você."
-                ),
+                if (recovering) {
+                    t(
+                        lang,
+                        "Avisamos a quien te dio el código. En cuanto confirme, tus datos (rol, saldos, multas e historial) se descargan automáticamente en este dispositivo. No cierres la app.",
+                        "Avisamos quem te deu o código. Assim que confirmar, seus dados (papel, saldos, multas e histórico) baixam automaticamente neste aparelho. Não feche o app."
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Tu perfil está listo. Avisamos a quien te invitó para que te active; cuando lo haga, tus datos se descargan automáticamente.",
+                        "Seu perfil está pronto. Avisamos quem te convidou para ativar você; quando ativar, seus dados baixam automaticamente."
+                    )
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                if (ui.relayStatus == RelayStatus.ONLINE) {
+                    t(lang, "En línea · esperando datos…", "Online · aguardando dados…")
+                } else if (ui.relayStatus == RelayStatus.OFFLINE) {
+                    t(lang, "Servidor caído · reintentaremos solos", "Servidor fora do ar · tentaremos sozinhos")
+                } else {
+                    t(lang, "Conectando…", "Conectando…")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold
             )
             Spacer(Modifier.height(20.dp))
             Surface(

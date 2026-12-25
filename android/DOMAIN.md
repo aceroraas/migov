@@ -6,9 +6,12 @@
 
 Paquete `dev.raas.migov`.
 
-- `Models.kt`: clases `@Serializable` de estado y payloads.
-- `Reducer.kt`: `object Reducer` + helpers de cálculo monetario/cobertura.
-- `ReducerTest.kt`: pruebas JUnit de las reglas críticas.
+- `Models.kt`: clases `@Serializable` de estado y payloads; `Roles.canSeeModule` / `Roles.isReadOnly` (visibilidad por rol).
+- `Reducer.kt`: `object Reducer` + helpers de cálculo monetario/cobertura, cierre y `pendingCloseMonths`.
+- `Invite.kt`: `Invite` (`migov1:`) y `RecoveryGrant` (`migovr1:`), firma/verificación/encode/decode.
+- `Repository.kt`: estado de UI, outbox/sync, política local de aprobación (`CONFIRM`/`PIN`/`AUTO`), invitación/recuperación y auto-cierre del Banco.
+- `Storage.kt`: `AppData` persistido (identidad, eventos, guías vistas, `approvalMode`, `usedRecoveryIds`, `expectedInviterId`…).
+- `ReducerTest.kt`: pruebas JUnit de las reglas críticas, roles, recuperación, presupuesto y cierre.
 
 ## Clases de estado (`Models.kt`)
 
@@ -18,7 +21,7 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
 @Serializable data class Member(
   val deviceId: String, val name: String, val role: String, // GOVERNMENT | BANK | OBSERVER | MINOR
   val sigPubKey: String, val encPubKey: String,
-  val username: String = "", val birthDate: String = "", val doc: String = "",
+  val username: String = "", val birthDate: String = "", val doc: String = "", val avatar: String = "",
   val joinedAt: Long = 0, val active: Boolean = true, val settled: Boolean = false
 )
 
@@ -74,7 +77,16 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
   val grossCents: Long = 0, val taxCents: Long = 0, val maintenanceCents: Long = 0,
   val freeCreditedCents: Long = 0, val finesCreated: Int = 0, val retributionCents: Long = 0
 )
-@Serializable data class MonthTracker(val month: String, val perMinor: Map<String, MinorMonthStats> = emptyMap())
+@Serializable data class MonthTracker(
+  val month: String, val perMinor: Map<String, MinorMonthStats> = emptyMap(),
+  val cashInCents: Long = 0, val cashOutCents: Long = 0 // montos reales (no convertidos)
+)
+
+@Serializable data class BudgetPlan(
+  val month: String, val approvedAt: Long, val approvedBy: String,
+  val availableAtApprovalCents: Long, val committedAtApprovalCents: Long,
+  val projectedIncomeCents: Long = 0, val note: String = ""
+)
 
 @Serializable data class MinorMonthSummary(
   val deviceId: String, val name: String, val grossCents: Long, val taxCents: Long,
@@ -83,7 +95,10 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
 )
 @Serializable data class MonthSummary(
   val month: String, val closedAt: Long, val closedBy: String,
-  val perMinor: List<MinorMonthSummary>, val retributionPaidCents: Long = 0
+  val perMinor: List<MinorMonthSummary>, val retributionPaidCents: Long = 0,
+  // Foto contable posterior al cierre; el sobrante sigue en budgetAvailableCents (arrastre automático).
+  val budgetAvailableCents: Long = 0, val budgetCommittedCents: Long = 0,
+  val cajaCents: Long = 0, val approvedMonth: String = ""
 )
 
 @Serializable data class LedgerEntry(
@@ -100,6 +115,7 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
   val accounts: Map<String, Account> = emptyMap(),
   val cajaCents: Long = 0, val budgetAvailableCents: Long = 0, val budgetCommittedCents: Long = 0,
   val approvedMonth: String = "",
+  val budgetPlans: Map<String, BudgetPlan> = emptyMap(),
   val ratePpm: Long = 1_000_000, val pendingRate: PendingRate? = null,
   val taxBps: Long = 1000, val maintenanceBps: Long = 0, val maintenanceAdjustments: Map<String, Long> = emptyMap(),
   val inflationBps: Long = 0, val inflationReason: String = "", val inflationReviewAt: Long = 0,
@@ -116,6 +132,17 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
 ```
 
 `Member.role`: `GOVERNMENT`, `BANK`, `OBSERVER`, `MINOR`. Una persona con doble rol se modela como el mismo `deviceId` con un solo rol; el MVP usa un rol por miembro (simplificación aceptada).
+
+### Visibilidad por rol (`Roles.canSeeModule`)
+
+| Rol | Módulos visibles | Acciones |
+| --- | --- | --- |
+| `GOVERNMENT` | Todos | Todas las de Gobierno + lectura del resto |
+| `BANK` | `home, bank, jobs, fines, payments, transfers, members, ledger, settings` | Caja, tasa, nómina, cobros de multas, validar/pagar, ejecutar transferencias, cierre, liquidación 18, invitar Observadores/Menores |
+| `OBSERVER` | `home, members, ledger, settings` | Solo lectura (`Roles.isReadOnly`): totales agregados de caja/presupuesto, sin jobs/multas/pagos/transferencias ni botones de acción |
+| `MINOR` | `home, jobs, fines, payments, transfers, settings` | Aceptar/entregar trabajos, multas propias, pedir pagos, transferir |
+
+El reducer sigue siendo la autoridad final: aunque la UI muestre un módulo, toda mutación valida el rol del autor.
 
 ## Interfaz del reducer
 
@@ -175,6 +202,10 @@ Notación autoridad: **GOV** = miembro activo rol `GOVERNMENT`; **BANK** = miemb
 
 - `member.added` (GOV o BANK) — payload `{member: Member}`. Validar deviceId único, sigPubKey/encPubKey únicos, `role` válido, no vacío; si `role == MINOR`: `doc` y `username` no vacíos y únicos entre menores; `active=true`, `settled=false`, `joinedAt = event.createdAt`. Añadir a `members`. Si `role` no es MINOR, ignorar doc/username. Si el autor es BANK solo puede invitar `OBSERVER` o `MINOR`; si es GOV puede invitar cualquier rol (máximo 2 GOVERNMENT activos; si ya hay 2 y se intenta otro → inválido).
 - `member.join.request`: no se aplica en reducer (lo procesa `SyncEngine`); devolver `applied=false, error="not_state_event"`.
+- `member.role.set` (GOV) `{memberId, role, reason?}`: reasigna un miembro activo no `settled` entre `GOVERNMENT`, `BANK` y `OBSERVER` (nunca `MINOR`, ni desde `MINOR` → `cannot_change_minor_role`; mismo rol → `same_role`). Debe quedar entre 1 y 2 `GOVERNMENT` activos (`last_government` / `too_many_government`). No cambia claves ni saldos; registra en ledger.
+- `member.update` (GOV) `{memberId, name, username?, doc?, birthDate?, avatar?}`: edita la ficha (nombre 1..80). Para menores, `username` y `doc` siguen siendo obligatorios y únicos entre menores (case-insensitive), `birthDate` debe ser `YYYY-MM-DD` y no futura; los campos en blanco conservan el valor previo. Para no menores ignora `username`/`doc`. No edita miembros `settled`.
+- `member.recover` (GOV; o BANK si el objetivo no es `GOVERNMENT`) `{oldDeviceId, member}`: rota las llaves de un miembro activo no `settled`. `member.deviceId` debe ser nuevo y distinto de `oldDeviceId` (`same_device`), sin colisión de `deviceId`/llaves (`duplicate_device`/`duplicate_key`); `member.role` debe coincidir con el rol actual (`invalid_role`). Conserva nombre, ficha, rol, `joinedAt` y estado, y remapea todas las referencias de `oldDeviceId` → nuevo id: cuentas, ajustes de manutención, trabajos (`assigneeId`, `createdBy`, instancias), multas, pagos, transferencias, trackers, resúmenes, planes de presupuesto y ledger (`actorId`, `refId`, `createdBy`). El dispositivo anterior queda fuera al no coincidir su clave con el miembro activo. Registra en ledger.
+- Recuperación (fuera del reducer): `RecoveryGrant` firmado por GOV/BANK (24 h, un solo uso, `migovr1:`) → nuevo dispositivo con `deviceId` nuevo envía `member.recover.request` al invitador del grant; solo ese invitador lo procesa, emite `member.recover` + `state.sync` privado y marca el grant como usado. El bootstrap `state.sync` solo se acepta del invitador esperado.
 
 ### Gobierno / reglas
 
@@ -182,7 +213,7 @@ Notación autoridad: **GOV** = miembro activo rol `GOVERNMENT`; **BANK** = miemb
 - `maintenance.adjust` (GOV) `{minorId, extraBps, reason}`: minor activo; `extraBps` 0..10000 (0 elimina ajuste); `taxBps + maintenanceBps + extraBps <= 10000`. Actualiza mapa.
 - `inflation.set` (GOV) `{bps, reason, reviewAt}`: bps 0..10000; reemplaza inflación vigente; `inflationReason`, `inflationReviewAt`; requiere `reason` no vacío. `inflation.clear` (GOV) `{}`: pone bps 0, limpia motivo/reviewAt.
 - `retribution.set` (GOV) `{enabled: Boolean}`: actualiza `goodCitizenEnabled`.
-- `budget.approve` (GOV) `{month}`: `month` debe ser `monthKey(event.createdAt, state.timezone)` y formato `YYYY-MM`; set `approvedMonth = month`. No mueve dinero.
+- `budget.approve` (GOV) `{month, projectedIncomeCents?, note?}`: `month` debe ser `monthKey(event.createdAt, state.timezone)` (`month_mismatch`) y formato `YYYY-MM`; `projectedIncomeCents >= 0`; `note <= 280`. Set `approvedMonth = month` y guarda `BudgetPlan` en `budgetPlans[month]` con `approvedBy`, `approvedAt`, `availableAtApprovalCents`, `committedAtApprovalCents`, `projectedIncomeCents` y `note`. Re-aprobar el mismo mes refresca la foto. Aprobar es solo una habilitación (impide/permite publicar trabajos y comprometer obligaciones nuevas): no mueve dinero ni crea saldo.
 - `fine.create` (GOV) `{id, minorId, title, amountCents, reason}`: minor activo no settled; `amountCents > 0`; id único; `title` y `reason` no vacíos. Añade `Fine(status=PENDING)` y suma `finesCreated` en el tracker del mes del evento.
 - `fine.indulto` (GOV) `{fineId, full: Boolean, newAmountCents?, reason}`: fine existente.
   - `full=true`: `debtCents=0`, `status=CLOSED`, `resolution="INDULTO_TOTAL"`, `resolvedAt=createdAt`.
@@ -193,7 +224,11 @@ Notación autoridad: **GOV** = miembro activo rol `GOVERNMENT`; **BANK** = miemb
 - `job.cancel` (GOV) `{jobId, reason}`: job activo; permitir solo si ninguna instancia está en `ACCEPTED|COMPLETED|CONFIRMED` (las `PAID`/`REJECTED` sí); `active=false`, `cancelled=true`; `budgetCommitted -= job.committedCents`, `budgetAvailable += job.committedCents`, `job.committedCents = 0`.
 - `job.confirm` (GOV) `{jobId, instanceId, percent, reason}`: instancia en `COMPLETED`; `percent` entero 1..100. Pasar a `CONFIRMED`, guardar `percent`, `confirmReason`, `confirmedAt`; capturar `inflationBps = state.inflationBps`, `taxBps = job.captureTaxBps`, `maintenanceBps = min(10000 - taxBps, job.captureMaintenanceBps + (state.maintenanceAdjustments[minorId] ?: 0))`. No mover presupuesto todavía.
 - `job.reject` (GOV) `{jobId, instanceId, reason}`: instancia en `ACCEPTED` o `COMPLETED`; pasar a `REJECTED`; liberar `baseCents`: `job.committedCents -= base`, `budgetCommitted -= base`, `budgetAvailable += base`.
-- `month.close` (BANK) `{month}`: formato `YYYY-MM`; debe ser estrictamente menor que `monthKey(event.createdAt, tz)` y mayor que `state.lastClosedMonth` (si `lastClosedMonth` vacío, cualquiera pasado). Calcular `MinorMonthSummary` para cada menor activo o con tracker en ese mes usando `monthTrackers[month]` (ceros si no existe): `name` del miembro, `debtAtCloseCents = totalDebtCents` (al momento del cierre), `finesCreated`, etc. Retribución buen ciudadano: solo si `goodCitizenEnabled`: para cada menor con `finesCreated == 0` y `debtAtCloseCents == 0`, `ret = min(mulDivHalfUp(taxCents, 10, 100), budgetAvailableDisponible)` repartido secuencialmente (ordenar por deviceId) solo si `cajaCents > 0`; reducir `budgetAvailable`, acreditar `account.freeCents += ret` (sin embargo de deudas porque deuda=0; si tuviera deuda no es elegible), sumar tracker retributionCents y `MinorMonthSummary.retributionCents`; si no hay caja/presupuesto para uno, no se paga y no genera deuda. Añadir `MonthSummary` a `monthlySummaries`, actualizar `lastClosedMonth = month`. Mantener tracked stats del mes para historial; opcional: no borrar.
+- `month.close` (BANK) `{month}`: cierre determinista y secuencial. Validaciones: formato `YYYY-MM` válido (`invalid_month`), estrictamente menor que `monthKey(event.createdAt, tz)` (`month_not_past`), no anterior al mes de creación del país (`month_before_country`), mayor que `lastClosedMonth` (`month_already_closed`) y exactamente el primer mes de `pendingCloseMonths(state, event.createdAt)` (`month_out_of_order`). `pendingCloseMonths` devuelve los meses terminados sin cerrar desde la creación (o el mes siguiente al último cerrado) hasta el mes anterior al actual, del más antiguo al más nuevo.
+  - Calcula `MinorMonthSummary` para cada menor activo o con tracker en ese mes usando `monthTrackers[month]` (ceros si no existe): `name`, `debtAtCloseCents = totalDebtCents` al cierre, `finesCreated`, etc.
+  - Retribución buen ciudadano: solo si `goodCitizenEnabled`; para cada menor con `finesCreated == 0` y `debtAtCloseCents == 0`, `ret = min(mulDivHalfUp(taxCents, 10, 100), budgetAvailableDisponible)` repartido secuencialmente (orden por deviceId) solo si `cajaCents > 0`; reduce `budgetAvailable`, acredita `account.freeCents += ret`, suma `retributionCents` al tracker y al resumen; si no hay caja/presupuesto no se paga ni genera deuda.
+  - Guarda `MonthSummary` con la foto posterior al cierre: `budgetAvailableCents`, `budgetCommittedCents`, `cajaCents` y `approvedMonth`; actualiza `lastClosedMonth`. No resetea ni mueve el fondo: lo no gastado sigue disponible (arrastre automático). Mantiene los trackers del mes para historial.
+  - El dispositivo Banco cierra automáticamente los meses pendientes al sincronizarse (`pendingCloseMonths`, hasta 24 por pasada), sin voto adicional. `Repository.closePendingMonths()` permite forzarlo a mano.
 - `minor.settle` (BANK) `{minorId}`: miembro MINOR activo no settled. Requerir `account.reservedCents == 0` y que no tenga solicitudes de pago/transferencias activas (REQUESTED/GOV_APPROVED/READY). 1) Cobrar deudas: `payDebts = min(account.freeCents, totalDebtCents)`; aplicar a multas con deuda ordenadas por `createdAt` ascendente (luego id) reduciendo `debtCents`/`paidCents` y sumando a `budgetAvailable`; `free -= payDebts`; las multas con deuda 0 pasan a `CLOSED` (si no lo estaban). 2) Perdonar deuda restante: todas las multas con `debtCents>0` → `debtCents=0`, `status=CLOSED`, `resolution="MAYORIA_EDAD_PERDONADA"` (conservar paid). 3) Pago del saldo restante: `real = countryToRealCentsFloor(account.freeCents, effectiveRatePpm(state, event.createdAt))`; requerir `cajaCents >= real`; `cajaCents -= real`; `free = 0`; `member.settled = true`. Validar `coverageOk` tras el paso 3; si falla, rechazar evento completo (no mutar). Registrar ledger con el monto real pagado.
 
 ### Trabajos (menor)
@@ -228,7 +263,10 @@ Notación autoridad: **GOV** = miembro activo rol `GOVERNMENT`; **BANK** = miemb
 
 ### Banco: caja, tasa, pagos
 
-- `cash.move` (BANK) `{direction, amountCents, reason}`: `amountCents > 0`; `reason` no vacío. `IN`: `rate = effectiveRatePpm(state, event.createdAt)`; `country = realToCountryCents(amountCents, rate)`; `cajaCents += amountCents`; `budgetAvailableCents += country`. `OUT`: `country = realToCountryCents(amountCents, rate)`; requerir `cajaCents >= amountCents` y `budgetAvailableCents >= country`; restar ambos; validar `coverageOk` tras el movimiento (con tasa efectiva al evento); si falla rechazar.
+- `cash.move` (BANK) `{direction, amountCents, reason}`: `amountCents > 0`; `reason` no vacío; `direction` en `IN|OUT`. `rate = effectiveRatePpm(state, event.createdAt)`; `country = realToCountryCents(amountCents, rate)`; `month = monthKey(event.createdAt, tz)`.
+  - `IN`: `cajaCents += amountCents`; `budgetAvailableCents += country` (fondo único: entra al presupuesto disponible del mes en curso y el sobrante arrastra; no hay bolsa separada de “próximo mes”); tracker `cashInCents += amountCents` (monto real). Ledger con monto real y moneda `REAL:<currency>`.
+  - `OUT`: requiere `cajaCents >= amountCents` (`insufficient_cash`) y `budgetAvailableCents >= country` (`insufficient_budget`); resta ambos; valida `coverageOk` con la tasa efectiva al evento (`coverage_below_100`); tracker `cashOutCents += amountCents`. Ledger con monto real.
+  - `cashInCents`/`cashOutCents` se guardan en centavos reales; se muestran etiquetados como “real”.
 - `rate.set` (BANK) `{ratePpm, reason}`: `ratePpm > 0` (y <= 1_000_000_000_000); `reason` no vacío; validar `coverageOk(state, ratePpm)`; `pendingRate = PendingRate(ratePpm, effectiveAt = event.createdAt + 24*3600*1000, announcedAt = event.createdAt, reason)`. Reemplaza cualquier pendiente anterior.
 - `payment.bank` auto y `payment.settle` según arriba.
 
@@ -238,12 +276,16 @@ Notación autoridad: **GOV** = miembro activo rol `GOVERNMENT`; **BANK** = miemb
 - `totalDebtCents = fines.filter { it.minorId == minorId }.sumOf { it.debtCents }`.
 - Aplicar pago a deudas (`applyDebtPayment(fines, minorId, amount)`): ordenar multas con `debtCents>0` por `createdAt` ascendente y luego id; repartir hasta agotar `amount`; devolver fines actualizadas y total aplicado. Quien llame suma lo aplicado a `budgetAvailableCents` (en `fine.pay` el pago es directo a una multa; en garnishment/payroll/transfer se usa el helper).
 - `monthKey(atMillis, timezone)`: `Instant.ofEpochMilli(atMillis).atZone(ZoneId.of(timezone)).toLocalDate()` → `YYYY-MM`. Si zona inválida usar `America/Sao_Paulo`.
+- `pendingCloseMonths(state, nowMillis)`: meses `YYYY-MM` terminados y no cerrados, del más antiguo al más nuevo (máx. 240), desde el mes de creación del país o el siguiente a `lastClosedMonth`. Base del cierre manual y del auto-cierre del Banco.
+- `realToCountryCents(realCents, ratePpm) = mulDivHalfUp(realCents, ratePpm, 1_000_000)`; `countryToRealCents` redondea mitad hacia arriba y `countryToRealCentsFloor` hacia abajo (liquidación 18).
 - `addMonths("2026-12", 1) = "2027-01"`; `previousMonth("2026-01) = "2025-12"`.
 - Trackers: helper `tracker(state, month)` que crea/actualiza `monthTrackers`; al modificar un menor, copiar mapa/listas.
 
 ## Cosas fuera del MVP (documentar, no implementar)
 
-- Doble voto real de dos miembros de Gobierno y vencimiento de 72 h (cada evento GOV requiere una sola firma).
+- Doble voto real de dos miembros de Gobierno y vencimiento de 72 h (cada evento GOV requiere una sola firma; con 2 Gobiernos la UI muestra un aviso de revisión).
+- Política local de aprobación (`AppData.approvalMode`): `CONFIRM` (hoja de impacto + un toque), `PIN` (impacto + PIN local) y `AUTO` (“Permitir”, sin preguntar); cada acción queda igual firmada en el ledger.
+- Revocación explícita del dispositivo anterior en el relay: tras `member.recover` deja de poder firmar eventos válidos porque su clave no coincide con el miembro activo.
 - Cifrado selectivo por rol: todos los miembros reciben los eventos cifrados por dispositivo; la UI restringe lo visible.
 - Fotos en entregas, campos tipados de pago, integración bancaria.
 - Sanciones automáticas de trabajos vencidos más allá de bloquear aceptación tras `deadlineAt`.

@@ -750,4 +750,339 @@ class ReducerTest {
         assertEquals(50L, Reducer.totalDebtCents(fineState, m1))
         assertEquals(0L, Reducer.totalDebtCents(fineState, m2))
     }
+
+    private fun addMemberState(st: CountryState, m: Member, author: String = govId): CountryState =
+        apply(st, ev("add-${m.deviceId}", "member.added", author, jsonObj(
+            "member" to kotlinx.serialization.json.Json.parseToJsonElement(AppJson.encodeToString(m))
+        )))
+
+    private fun memberPayload(m: Member) =
+        kotlinx.serialization.json.Json.parseToJsonElement(AppJson.encodeToString(m))
+
+    // ---------- roles, member config, recovery ----------
+
+    @Test fun roleModuleVisibilityMatrix() {
+        val all = listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
+        assertTrue(all.all { Roles.canSeeModule(Roles.GOVERNMENT, it) })
+        assertEquals(
+            setOf("home", "bank", "jobs", "fines", "payments", "transfers", "members", "ledger", "settings"),
+            all.filter { Roles.canSeeModule(Roles.BANK, it) }.toSet()
+        )
+        assertEquals(
+            setOf("home", "members", "ledger", "settings"),
+            all.filter { Roles.canSeeModule(Roles.OBSERVER, it) }.toSet()
+        )
+        assertEquals(
+            setOf("home", "jobs", "fines", "payments", "transfers", "settings"),
+            all.filter { Roles.canSeeModule(Roles.MINOR, it) }.toSet()
+        )
+        assertEquals(setOf("home", "settings"), all.filter { Roles.canSeeModule("UNKNOWN", it) }.toSet())
+        assertTrue(Roles.isReadOnly(Roles.OBSERVER))
+        listOf(Roles.GOVERNMENT, Roles.BANK, Roles.MINOR, "UNKNOWN").forEach { assertFalse(Roles.isReadOnly(it)) }
+    }
+
+    @Test fun memberRoleChangeRules() {
+        val st = base()
+        fail(st, ev("r-bank", "member.role.set", bankId, jsonObj("memberId" to obsId, "role" to Roles.BANK)), "forbidden")
+        fail(st, ev("r-minor-target", "member.role.set", govId, jsonObj("memberId" to m1, "role" to Roles.OBSERVER)), "cannot_change_minor_role")
+        fail(st, ev("r-minor-new", "member.role.set", govId, jsonObj("memberId" to obsId, "role" to Roles.MINOR)), "cannot_change_minor_role")
+        fail(st, ev("r-invalid", "member.role.set", govId, jsonObj("memberId" to obsId, "role" to "KING")), "invalid_role")
+        fail(st, ev("r-same", "member.role.set", govId, jsonObj("memberId" to obsId, "role" to Roles.OBSERVER)), "same_role")
+        fail(st, ev("r-missing-role", "member.role.set", govId, jsonObj("memberId" to obsId)), "missing_role")
+        fail(st, ev("r-missing-member", "member.role.set", govId, jsonObj("role" to Roles.BANK)), "missing_memberId")
+        fail(st, ev("r-notfound", "member.role.set", govId, jsonObj("memberId" to "nope", "role" to Roles.BANK)), "member_not_found")
+
+        val obsToBank = apply(st, ev("r-ok", "member.role.set", govId, jsonObj("memberId" to obsId, "role" to Roles.BANK, "reason" to "tesorería")))
+        assertEquals(Roles.BANK, obsToBank.members.first { it.deviceId == obsId }.role)
+        assertEquals("member.role.set", obsToBank.ledger.last().type)
+        assertEquals(obsId, obsToBank.ledger.last().refId)
+        // Never 0 Governments.
+        fail(st, ev("r-last", "member.role.set", govId, jsonObj("memberId" to govId, "role" to Roles.OBSERVER)), "last_government")
+        // Two Governments: demoting one is fine, promoting a third is not.
+        val gov2 = member("gov2000000000000001", Roles.GOVERNMENT)
+        val twoGov = addMemberState(st, gov2)
+        fail(twoGov, ev("r-max", "member.role.set", govId, jsonObj("memberId" to bankId, "role" to Roles.GOVERNMENT)), "too_many_government")
+        val oneGov = apply(twoGov, ev("r-demote", "member.role.set", govId, jsonObj("memberId" to govId, "role" to Roles.BANK)))
+        assertEquals(1, oneGov.members.count { it.role == Roles.GOVERNMENT && it.active })
+        assertEquals(Roles.BANK, oneGov.members.first { it.deviceId == govId }.role)
+        val twoGovAgain = apply(oneGov, ev("r-promote", "member.role.set", gov2.deviceId, jsonObj("memberId" to obsId, "role" to Roles.GOVERNMENT)))
+        assertEquals(2, twoGovAgain.members.count { it.role == Roles.GOVERNMENT && it.active })
+        // Settled member cannot have its role changed.
+        val settled = st.copy(members = st.members.map { if (it.deviceId == obsId) it.copy(settled = true) else it })
+        fail(settled, ev("r-settled", "member.role.set", govId, jsonObj("memberId" to obsId, "role" to Roles.BANK)), "member_not_found")
+    }
+
+    @Test fun memberProfileUpdateRules() {
+        val st = base()
+        fail(st, ev("u-bank", "member.update", bankId, jsonObj("memberId" to m1, "name" to "X")), "forbidden")
+        fail(st, ev("u-blank", "member.update", govId, jsonObj("memberId" to m1, "name" to " ")), "invalid_name")
+        fail(st, ev("u-long", "member.update", govId, jsonObj("memberId" to m1, "name" to "a".repeat(81))), "invalid_name")
+        fail(st, ev("u-notfound", "member.update", govId, jsonObj("memberId" to "x", "name" to "X")), "member_not_found")
+
+        val renamed = apply(st, ev("u-obs", "member.update", govId, jsonObj("memberId" to obsId, "name" to "Abuela", "username" to "x", "doc" to "y")))
+        val obs = renamed.members.first { it.deviceId == obsId }
+        assertEquals("Abuela", obs.name)
+        assertEquals("", obs.username)
+        assertEquals("", obs.doc)
+
+        fail(st, ev("u-dup-user", "member.update", govId, jsonObj("memberId" to m1, "name" to "N", "username" to "@U2", "doc" to "D1")), "duplicate_username")
+        fail(st, ev("u-dup-doc", "member.update", govId, jsonObj("memberId" to m1, "name" to "N", "username" to "u1", "doc" to "d2")), "duplicate_doc")
+        fail(st, ev("u-future", "member.update", govId, jsonObj("memberId" to m1, "name" to "N", "username" to "u1", "doc" to "D1", "birthDate" to "2026-02-11")), "invalid_birthdate")
+        fail(st, ev("u-baddate", "member.update", govId, jsonObj("memberId" to m1, "name" to "N", "username" to "u1", "doc" to "D1", "birthDate" to "10/02/2015")), "invalid_birthdate")
+        fail(st, ev("u-userlen", "member.update", govId, jsonObj("memberId" to m1, "name" to "N", "username" to "u".repeat(33), "doc" to "D1")), "invalid_member_fields")
+
+        val updated = apply(st, ev("u-ok", "member.update", govId, jsonObj(
+            "memberId" to m1, "name" to "Ana", "username" to "@ana", "doc" to "D9", "birthDate" to "2015-05-01"
+        )))
+        val ana = updated.members.first { it.deviceId == m1 }
+        assertEquals("Ana", ana.name)
+        assertEquals("ana", ana.username)
+        assertEquals("D9", ana.doc)
+        assertEquals("2015-05-01", ana.birthDate)
+        assertEquals("member.update", updated.ledger.last().type)
+        // Defaults keep previous values when blank.
+        val kept = apply(updated, ev("u-keep", "member.update", govId, jsonObj("memberId" to m1, "name" to "Ana María", "username" to "", "doc" to "", "birthDate" to "")))
+        val ana2 = kept.members.first { it.deviceId == m1 }
+        assertEquals("Ana María", ana2.name)
+        assertEquals("ana", ana2.username)
+        assertEquals("D9", ana2.doc)
+        assertEquals("2015-05-01", ana2.birthDate)
+        val settled = st.copy(members = st.members.map { if (it.deviceId == m1) it.copy(settled = true) else it })
+        fail(settled, ev("u-settled", "member.update", govId, jsonObj("memberId" to m1, "name" to "Z")), "member_not_found")
+    }
+
+    @Test fun memberRecoveryRemapsReferencesAndKeepsProfile() {
+        var st = base(free1 = 5000, caja = 500_000, budget = 100_000)
+        st = publishJob(st, id = "job-rec", baseCents = 1000, at = t0 + 1)
+        st = apply(st, ev("acc-rec", "job.accept", m1, jsonObj("jobId" to "job-rec"), t0 + 10))
+        // Requests must be created before the blocking fine exists.
+        st = apply(st, ev("pay-rec", "payment.request", m1, jsonObj("id" to "p-rec", "amountCents" to 1000L, "method" to "Pix", "concept" to "C", "details" to ""), t0 + 20))
+        st = apply(st, ev("tr-rec", "transfer.request", m1, jsonObj("id" to "t-rec", "toId" to m2, "amountCents" to 500L), t0 + 30))
+        st = apply(st, ev("fine-rec", "fine.create", govId, jsonObj("id" to "f-rec", "minorId" to m1, "title" to "T", "amountCents" to 1000L, "reason" to "R"), t0 + 40))
+        st = apply(st, ev("in-rec", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 1000L, "reason" to "x"), t0 + 50))
+        st = apply(st, ev("plan-rec", "budget.approve", govId, jsonObj("month" to "2026-02", "projectedIncomeCents" to 1000L, "note" to "n"), t0 + 60))
+        st = withTracker(st, "2026-01", m1tax = 500, m1fines = 0, m2tax = 0, m2fines = 0)
+        st = apply(st, ev("close-rec", "month.close", bankId, jsonObj("month" to "2026-01"), t0 + 70))
+        st = apply(st, ev("res-rec", "maintenance.adjust", govId, jsonObj("minorId" to m1, "extraBps" to 100L, "reason" to "x"), t0 + 75))
+
+        val newId = "min1rec0000000000001"
+        val replacement = Member(deviceId = newId, name = "ignored", role = Roles.MINOR, sigPubKey = "sig-new-m1", encPubKey = "enc-new-m1")
+        val payload = jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement))
+
+        fail(st, ev("rec-minor-author", "member.recover", m2, payload, t0 + 80), "forbidden")
+        fail(st, ev("rec-missing-old", "member.recover", govId, jsonObj("member" to memberPayload(replacement)), t0 + 80), "missing_oldDeviceId")
+        fail(st, ev("rec-missing-member", "member.recover", govId, jsonObj("oldDeviceId" to m1), t0 + 80), "missing_member")
+        fail(st, ev("rec-notfound", "member.recover", govId, jsonObj("oldDeviceId" to "nope", "member" to memberPayload(replacement)), t0 + 80), "member_not_found")
+        fail(st, ev("rec-same", "member.recover", govId, jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement.copy(deviceId = m1))), t0 + 80), "same_device")
+        fail(st, ev("rec-dup-device", "member.recover", govId, jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement.copy(deviceId = m2))), t0 + 80), "duplicate_device")
+        fail(st, ev("rec-dup-key", "member.recover", govId, jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement.copy(sigPubKey = "sig-$govId"))), t0 + 80), "duplicate_key")
+        fail(st, ev("rec-role", "member.recover", govId, jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement.copy(role = Roles.OBSERVER))), t0 + 80), "invalid_role")
+        fail(st, ev("rec-blank", "member.recover", govId, jsonObj("oldDeviceId" to m1, "member" to memberPayload(replacement.copy(sigPubKey = ""))), t0 + 80), "invalid_member_fields")
+        val settled = st.copy(members = st.members.map { if (it.deviceId == m1) it.copy(settled = true) else it })
+        fail(settled, ev("rec-settled", "member.recover", govId, payload, t0 + 80), "member_not_found")
+        // Bank cannot recover a Government member.
+        val govReplacement = Member(deviceId = "gov1rec0000000000001", name = "G", role = Roles.GOVERNMENT, sigPubKey = "sig-new-gov", encPubKey = "enc-new-gov")
+        fail(st, ev("rec-bank-gov", "member.recover", bankId, jsonObj("oldDeviceId" to govId, "member" to memberPayload(govReplacement)), t0 + 80), "forbidden")
+
+        val rec = apply(st, ev("rec-ok", "member.recover", govId, payload, t0 + 90))
+        assertTrue(rec.members.none { it.deviceId == m1 })
+        val m = rec.members.first { it.deviceId == newId }
+        assertEquals(Roles.MINOR, m.role)
+        assertEquals("Name-$m1", m.name)
+        assertEquals("u1", m.username)
+        assertEquals("D1", m.doc)
+        assertEquals("sig-new-m1", m.sigPubKey)
+        assertEquals("enc-new-m1", m.encPubKey)
+        assertTrue(m.active)
+        assertFalse(m.settled)
+        // Account balances, reservations and maintenance adjustments remapped.
+        assertFalse(rec.accounts.containsKey(m1))
+        assertEquals(st.accounts[m1]!!.freeCents, rec.accounts[newId]!!.freeCents)
+        assertEquals(st.accounts[m1]!!.reservedCents, rec.accounts[newId]!!.reservedCents)
+        assertEquals(newId, rec.accounts[newId]!!.deviceId)
+        assertEquals(100L, rec.maintenanceAdjustments[newId])
+        assertFalse(rec.maintenanceAdjustments.containsKey(m1))
+        // Jobs, fines, payments, transfers.
+        val job = rec.jobs.first { it.id == "job-rec" }
+        assertEquals(newId, job.assigneeId)
+        assertEquals(newId, job.instances.first().minorId)
+        assertEquals(newId, rec.fines.first { it.id == "f-rec" }.minorId)
+        assertEquals(newId, rec.paymentRequests.first { it.id == "p-rec" }.minorId)
+        assertEquals(newId, rec.transfers.first { it.id == "t-rec" }.fromId)
+        // Trackers, summaries, ledger.
+        assertTrue(rec.monthTrackers["2026-01"]!!.perMinor.containsKey(newId))
+        assertFalse(rec.monthTrackers["2026-01"]!!.perMinor.containsKey(m1))
+        assertTrue(rec.monthlySummaries.first { it.month == "2026-01" }.perMinor.any { it.deviceId == newId })
+        assertTrue(rec.ledger.none { it.actorId == m1 || it.refId == m1 })
+        assertTrue(rec.ledger.any { it.actorId == newId })
+        assertEquals("member.recover", rec.ledger.last().type)
+        assertEquals(newId, rec.ledger.last().refId)
+        // Old device key no longer matches the active member list.
+        assertTrue(rec.members.none { it.sigPubKey == "sig-$m1" })
+    }
+
+    @Test fun recoveringGovernmentRemapsCreatedByAndBudgetPlan() {
+        val gov2Id = "gov2000000000000001"
+        var st = addMemberState(base(), member(gov2Id, Roles.GOVERNMENT))
+        st = apply(st, ev("plan-g", "budget.approve", govId, jsonObj("month" to "2026-02", "projectedIncomeCents" to 100L)))
+        val newGovId = "gov1rec0000000000001"
+        val replacement = Member(deviceId = newGovId, name = "G", role = Roles.GOVERNMENT, sigPubKey = "sig-new-gov", encPubKey = "enc-new-gov")
+        val rec = apply(st, ev("rec-gov", "member.recover", gov2Id, jsonObj("oldDeviceId" to govId, "member" to memberPayload(replacement)), t0 + 5))
+        assertTrue(rec.members.any { it.deviceId == newGovId && it.role == Roles.GOVERNMENT && it.active })
+        assertTrue(rec.members.none { it.deviceId == govId })
+        assertEquals(newGovId, rec.createdBy)
+        assertEquals(newGovId, rec.budgetPlans["2026-02"]!!.approvedBy)
+        assertEquals(2, rec.members.count { it.role == Roles.GOVERNMENT && it.active }) // newGov + gov2
+    }
+
+    @Test fun recoveryGrantSignEncodeDecodeAndValidate() {
+        val seed = Crypto.randomBytes(32)
+        val pub = Crypto.b64(Crypto.ed25519PublicFromSeed(seed))
+        val dev = Crypto.deviceIdFromSigPub(pub)
+        val g = RecoveryGrant(
+            grantId = "grant-1",
+            countryId = cid,
+            memberId = m1,
+            memberName = "Ana",
+            memberRole = Roles.MINOR,
+            inviterDeviceId = dev,
+            inviterName = "Abuelo",
+            inviterSigPubKey = pub,
+            inviterEncPubKey = "enc-x",
+            relayUrl = "https://relay.example",
+            expiresAt = 2_000_000L
+        )
+        assertFalse(verifyRecoveryGrant(g))
+        val signed = signRecoveryGrant(g, seed)
+        assertTrue(verifyRecoveryGrant(signed))
+        val code = encodeRecoveryGrant(signed)
+        assertTrue(code.startsWith(RECOVERY_PREFIX))
+        assertEquals(signed, decodeRecoveryGrant(code))
+        // Raw JSON is accepted; invite prefix is rejected.
+        assertNull(decodeRecoveryGrant(code.replaceFirst(RECOVERY_PREFIX, INVITE_PREFIX)))
+        assertNull(decodeRecoveryGrant("basura"))
+        // Any tampering invalidates the signature.
+        assertFalse(verifyRecoveryGrant(signed.copy(memberRole = Roles.GOVERNMENT)))
+        assertFalse(verifyRecoveryGrant(signed.copy(expiresAt = signed.expiresAt + 1)))
+        assertFalse(verifyRecoveryGrant(signed.copy(memberId = m2)))
+        assertFalse(verifyRecoveryGrant(signed.copy(signature = "")))
+        val otherPub = Crypto.b64(Crypto.ed25519PublicFromSeed(Crypto.randomBytes(32)))
+        val wrongKey = signed.copy(inviterSigPubKey = otherPub, inviterDeviceId = Crypto.deviceIdFromSigPub(otherPub))
+        assertFalse(verifyRecoveryGrant(signRecoveryGrant(wrongKey, seed)))
+    }
+
+    // ---------- budget plan, cash tracker, month close order ----------
+
+    @Test fun budgetPlanApprovalSnapshotAndNoMoneyMovement() {
+        var st = base(approvedMonth = "", caja = 300_000, budget = 100_000)
+        fail(st, ev("b-bank", "budget.approve", bankId, jsonObj("month" to "2026-02")), "forbidden")
+        fail(st, ev("b-wrong", "budget.approve", govId, jsonObj("month" to "2026-01")), "month_mismatch")
+        fail(st, ev("b-missing", "budget.approve", govId, jsonObj()), "missing_month")
+        fail(st, ev("b-neg", "budget.approve", govId, jsonObj("month" to "2026-02", "projectedIncomeCents" to -1L)), "invalid_amount")
+        fail(st, ev("b-note", "budget.approve", govId, jsonObj("month" to "2026-02", "note" to "x".repeat(281))), "note_too_long")
+
+        val approved = apply(st, ev("b-ok", "budget.approve", govId, jsonObj("month" to "2026-02", "projectedIncomeCents" to 50_000L, "note" to "  Plan familiar  ")))
+        assertEquals("2026-02", approved.approvedMonth)
+        val plan = approved.budgetPlans["2026-02"]!!
+        assertEquals(govId, plan.approvedBy)
+        assertEquals(t0, plan.approvedAt)
+        assertEquals(100_000L, plan.availableAtApprovalCents)
+        assertEquals(0L, plan.committedAtApprovalCents)
+        assertEquals(50_000L, plan.projectedIncomeCents)
+        assertEquals("Plan familiar", plan.note)
+        // Approving is an authorization gate only: no money moves.
+        assertEquals(300_000L, approved.cajaCents)
+        assertEquals(100_000L, approved.budgetAvailableCents)
+        assertEquals(0L, approved.budgetCommittedCents)
+        assertEquals(st.accounts, approved.accounts)
+        assertEquals("budget.approve", approved.ledger.last().type)
+        // The approved month enables publishing jobs.
+        val withJob = publishJob(approved, id = "job-b", baseCents = 20_000)
+        assertEquals(20_000L, withJob.budgetCommittedCents)
+        // Cash income lands in available budget; re-approving refreshes the plan snapshot.
+        val withCash = apply(withJob, ev("b-cash", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 10_000L, "reason" to "aporte"), t0 + 1))
+        val re = apply(withCash, ev("b-re", "budget.approve", govId, jsonObj("month" to "2026-02", "projectedIncomeCents" to 60_000L), t0 + 2))
+        val plan2 = re.budgetPlans["2026-02"]!!
+        assertEquals(90_000L, plan2.availableAtApprovalCents)
+        assertEquals(20_000L, plan2.committedAtApprovalCents)
+        assertEquals(60_000L, plan2.projectedIncomeCents)
+        assertEquals(govId, plan2.approvedBy)
+        assertTrue(re.ledger.last().description.contains("actualizado"))
+    }
+
+    @Test fun cashMoveUpdatesTrackerAndRejectsBudgetOverdraw() {
+        var st = base(caja = 300_000, budget = 100_000, ratePpm = 2_000_000)
+        st = apply(st, ev("cin", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 5000L, "reason" to "x"), t0))
+        assertEquals(305_000L, st.cajaCents)
+        assertEquals(110_000L, st.budgetAvailableCents)
+        assertEquals(5000L, st.monthTrackers["2026-02"]!!.cashInCents)
+        assertEquals(0L, st.monthTrackers["2026-02"]!!.cashOutCents)
+        assertEquals("REAL:BRL", st.ledger.last().currency)
+        st = apply(st, ev("cout", "cash.move", bankId, jsonObj("direction" to "OUT", "amountCents" to 2000L, "reason" to "y"), t0 + 1))
+        assertEquals(303_000L, st.cajaCents)
+        assertEquals(106_000L, st.budgetAvailableCents)
+        assertEquals(5000L, st.monthTrackers["2026-02"]!!.cashInCents)
+        assertEquals(2000L, st.monthTrackers["2026-02"]!!.cashOutCents)
+        // Tracker is per month in the country's timezone.
+        val march = Instant.parse("2026-03-02T12:00:00Z").toEpochMilli()
+        val m = apply(st, ev("cin-mar", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 1000L, "reason" to "x"), march))
+        assertEquals(1000L, m.monthTrackers["2026-03"]!!.cashInCents)
+        assertEquals(5000L, m.monthTrackers["2026-02"]!!.cashInCents)
+        // OUT cannot overdraw available budget even when real cash exists.
+        val low = base(caja = 300_000, budget = 10_000, ratePpm = 1_000_000)
+        fail(low, ev("cout-bad", "cash.move", bankId, jsonObj("direction" to "OUT", "amountCents" to 15_000L, "reason" to "x")), "insufficient_budget")
+        fail(low, ev("cin-missing", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 100L)), "missing_reason")
+        fail(low, ev("cin-dir", "cash.move", bankId, jsonObj("amountCents" to 100L, "reason" to "x")), "missing_direction")
+        fail(low, ev("cin-zero", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 0L, "reason" to "x")), "invalid_amount")
+    }
+
+    @Test fun monthCloseOrderSnapshotsAndPendingList() {
+        val nov = Instant.parse("2025-11-15T12:00:00Z").toEpochMilli()
+        val baseNov = base(caja = 300_000, budget = 100_000, approvedMonth = "2026-02").copy(createdAt = nov)
+        assertEquals(listOf("2025-11", "2025-12", "2026-01"), Reducer.pendingCloseMonths(baseNov, t0))
+        assertEquals(listOf("2025-11", "2025-12", "2026-01"), Reducer.pendingCloseMonths(baseNov.copy(lastClosedMonth = "2025-10"), t0))
+        assertEquals(listOf("2025-12", "2026-01"), Reducer.pendingCloseMonths(baseNov.copy(lastClosedMonth = "2025-11"), t0))
+        assertEquals(emptyList<String>(), Reducer.pendingCloseMonths(baseNov.copy(lastClosedMonth = "2026-01"), t0))
+        val feb = Instant.parse("2026-02-05T12:00:00Z").toEpochMilli()
+        assertEquals(emptyList<String>(), Reducer.pendingCloseMonths(baseNov.copy(createdAt = feb), t0))
+
+        fail(baseNov, ev("c-current", "month.close", bankId, jsonObj("month" to "2026-02")), "month_not_past")
+        fail(baseNov, ev("c-future", "month.close", bankId, jsonObj("month" to "2026-03")), "month_not_past")
+        fail(baseNov, ev("c-before", "month.close", bankId, jsonObj("month" to "2025-10")), "month_before_country")
+        fail(baseNov, ev("c-format", "month.close", bankId, jsonObj("month" to "2026-1")), "invalid_month")
+        fail(baseNov, ev("c-ym", "month.close", bankId, jsonObj("month" to "2026-13")), "invalid_month")
+        fail(baseNov, ev("c-missing", "month.close", bankId, jsonObj()), "missing_month")
+        fail(baseNov, ev("c-order", "month.close", bankId, jsonObj("month" to "2026-01")), "month_out_of_order")
+        fail(baseNov, ev("c-gov", "month.close", govId, jsonObj("month" to "2025-11")), "forbidden")
+
+        var st = withTracker(baseNov, "2025-11", m1tax = 5000, m1fines = 0, m2tax = 0, m2fines = 0)
+        st = apply(st, ev("r-on", "retribution.set", govId, jsonObj("enabled" to true), t0 + 1))
+        st = publishJob(st, id = "job-c", baseCents = 10_000, at = t0 + 2)
+        val beforeCloseBudget = st.budgetAvailableCents
+        assertEquals(90_000L, beforeCloseBudget)
+        st = apply(st, ev("c-nov", "month.close", bankId, jsonObj("month" to "2025-11"), t0 + 10))
+        assertEquals("2025-11", st.lastClosedMonth)
+        val sNov = st.monthlySummaries.first { it.month == "2025-11" }
+        assertEquals(500L, sNov.retributionPaidCents)
+        assertEquals(500L, sNov.perMinor.first { it.deviceId == m1 }.retributionCents)
+        assertEquals("2026-02", sNov.approvedMonth)
+        assertEquals(bankId, sNov.closedBy)
+        assertEquals(10_000L, sNov.budgetCommittedCents)
+        assertEquals(300_000L, sNov.cajaCents)
+        assertEquals(89_500L, sNov.budgetAvailableCents)
+        // Snapshot is the post-close state: carryover stays available, nothing is reset.
+        assertEquals(89_500L, st.budgetAvailableCents)
+        assertEquals(10_000L, st.budgetCommittedCents)
+        assertEquals(500L, st.accounts[m1]!!.freeCents)
+        assertTrue(st.ledger.last().description.contains("Cierre mensual 2025-11"))
+        fail(st, ev("c-nov-again", "month.close", bankId, jsonObj("month" to "2025-11"), t0 + 11), "month_already_closed")
+        fail(st, ev("c-jan-early", "month.close", bankId, jsonObj("month" to "2026-01"), t0 + 12), "month_out_of_order")
+        st = apply(st, ev("c-dec", "month.close", bankId, jsonObj("month" to "2025-12"), t0 + 13))
+        st = apply(st, ev("c-jan", "month.close", bankId, jsonObj("month" to "2026-01"), t0 + 14))
+        assertEquals("2026-01", st.lastClosedMonth)
+        assertEquals(3, st.monthlySummaries.size)
+        assertTrue(Reducer.pendingCloseMonths(st, t0 + 20).isEmpty())
+        assertEquals(listOf("2025-11", "2025-12", "2026-01"), st.monthlySummaries.map { it.month })
+    }
+
 }

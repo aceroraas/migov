@@ -49,7 +49,14 @@ data class AppData(
     val appliedEventIds: List<String> = emptyList(),
     val usedInviteIds: List<String> = emptyList(),
     val seq: Long = 0,
-    val lastSyncAt: Long = 0
+    val lastSyncAt: Long = 0,
+    val seenGuides: List<String> = emptyList(),
+    val approvalMode: String = "CONFIRM",
+    val usedRecoveryIds: List<String> = emptyList(),
+    // While waiting for the first snapshot, only this inviter/authority may deliver `state.sync`.
+    val expectedInviterId: String = "",
+    val expectedInviterSigPubKey: String = "",
+    val pendingMode: String = ""
 )
 
 /** Wraps the device's secret material with a non-exportable Android Keystore key. */

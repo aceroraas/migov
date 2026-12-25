@@ -52,18 +52,24 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.0.0`, minSdk 26, targetSdk 34.
 
 - Onboarding por pasos: Acceder → perfil (Gobierno / Banco / Cliente) → crear país (wizard full-screen, solo Gobierno) o unirse con invitación por QR **o** código `migov1:...` (uno u otro). El menor registra nombre, edad y foto opcional; su documento ficticio se genera solo.
+- Recuperación de acceso: si un miembro pierde el teléfono, Gobierno o Banco genera un código firmado de un solo uso y 24 h (`migovr1:...`); en el dispositivo nuevo se escanea en Acceder → “¿Perdiste el acceso? Recuperar cuenta” y los datos (rol, saldos, multas e historial) se descargan automáticamente. El dispositivo anterior queda fuera.
 - PIN local de 4 dígitos (se pide al abrir la app; se guarda cifrado en el backups ZIP). La zona horaria se detecta automáticamente del teléfono y no se muestra en la UI.
-- Roles en MVP: Gobierno (reglas, presupuesto, trabajos, multas, apelaciones, indultos), Banco (tasa, caja, nómina, pagos, transferencias, cierre mensual, liquidación 18), Observador y Menor (trabajos, multas, pagos, transferencias). Un miembro por dispositivo.
-- Sincronización: loop en primer plano (5 s en línea / 10 s sin red) + WorkManager cada 15 min; sin FCM.
+- Roles y visibilidad: Gobierno ve y opera todo; Banco ve caja, tasa, trabajos (nómina), multas (cobros), pagos, transferencias, miembros (invita Observadores/Menores), historial y ajustes; Observador es solo lectura (Inicio con totales agregados, Miembros, Historial, Ajustes); Menor ve su saldo, trabajos, multas, pagos, transferencias y ajustes. Gobierno edita fichas y reasigna roles entre Gobierno/Banco/Observador (nunca a un menor; siempre queda 1 o 2 Gobiernos). Un miembro por dispositivo.
+- Aprobación de cambios: cada acción muestra una hoja de impacto (qué cambia, qué no y que queda firmado). En Ajustes se elige la política local del dispositivo: confirmar con impacto, impacto + PIN aprobatorio, o “Permitir” automático. Con 2 Gobiernos, los cambios sensibles avisan que el otro miembro puede revisarlos (doble firma automática pendiente en el MVP).
+- Presupuesto y cierre: el Banco registra primero el dinero real (`cash.move IN`): suma a la caja real y, convertido a la tasa vigente, al presupuesto disponible del mes en curso (fondo único, sin bolsa separada de “próximo mes”; lo no gastado arrastra). Gobierno aprueba el plan del mes solo como habilitación (no mueve dinero). Al empezar el día 1 (hora del país) el Banco cierra automáticamente los meses terminados, del más antiguo al más nuevo, sin voto extra, guardando una foto de caja/presupuesto/comprometido y pagando la retribución de buen ciudadano si está activa.
+- Guías por módulo: cada pestaña tiene una guía de primera vez, botón de ayuda (?) y explicaciones por ajuste; “Ver guías de nuevo” en Ajustes.
+- Sincronización: loop en primer plano (5 s en línea / 10 s sin red; 2,5 s mientras espera la descarga inicial o una recuperación) + WorkManager cada 15 min; sin FCM.
 - URL del relay configurable en Ajustes (por defecto `https://migov.raasdev.xyz`); permite `http://` en red local (`usesCleartextTraffic=true`).
 - La app avisa con banner “Servidor caído” cuando `/healthz` o la sincronización fallan y encola las acciones en el outbox local.
-- Invitaciones por QR firmado (vence 7 días, un solo uso); credenciales locales cifradas con Android Keystore.
+- Invitaciones por QR/código firmado (vence 7 días, un solo uso); credenciales locales cifradas con Android Keystore.
 - Copia de seguridad: ZIP opcional cifrado con contraseña (AES-256-GCM + PBKDF2), exportar/importar desde Ajustes (responsabilidad del Gobierno/familia).
 - Bilingüe español / portugués (BR), tema claro/oscuro.
 
 ### Simplificaciones del MVP
 
-- Un rol por miembro; no se implementa aún el doble voto de dos miembros de Gobierno ni el vencimiento de 72 h (cada acto de Gobierno lleva una firma).
-- Todos los miembros reciben los eventos cifrados por dispositivo; la UI limita lo que cada rol ve.
+- Un rol por miembro; no se implementa aún el doble voto de dos miembros de Gobierno ni el vencimiento de 72 h (cada acto de Gobierno lleva una firma y, con 2 Gobiernos, se muestra un aviso de revisión).
+- Todos los miembros reciben los eventos cifrados por dispositivo; la UI limita lo que cada rol ve. Un dispositivo revocado tras recuperación es rechazado por clave aunque siga recibiendo eventos.
+- La recuperación no revoca explícitamente el dispositivo anterior en el relay; deja de poder firmar eventos válidos porque su clave ya no coincide con el miembro activo.
+- Los snapshots de `state.sync` recortan historial de visualización (300 entradas de ledger, 24 cierres y 24 trackers) para caber en el límite del relay.
 - Sin FCM: la sincronización usa long-poll en primer plano y WorkManager en segundo plano.
 - El relay es agnóstico: la app habla el contrato de `PROTOCOL.md`; para Firebase basta un adaptador que exponga los mismos endpoints o un `RelayTransport` nuevo.

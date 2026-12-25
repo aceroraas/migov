@@ -26,6 +26,13 @@ migov-register-v1\n
 
 `signature = Base64(Ed25519(sigPrivKey, mensaje))`.
 
+## Invitación y recuperación
+
+- **Invitación** (`migov1:<Base64(JSON)>`): `Invite{inviteId, countryId, inviterDeviceId, inviterName, inviterSigPubKey, inviterEncPubKey, relayUrl, role, expiresAt, signature}`. Firma `migov-invite-v1` + campos; vence a los 7 días y es de un solo uso. El nuevo miembro crea sus propias llaves (su `deviceId = hash(sigPubKey)`), envía `member.join.request` al invitador y este emite `member.added` + `state.sync` privado.
+- **Recuperación** (`migovr1:<Base64(JSON)>`): `RecoveryGrant{grantId, countryId, memberId, memberName, memberRole, inviterDeviceId, inviterName, inviterSigPubKey, inviterEncPubKey, relayUrl, expiresAt, signature}`. Firma `migov-recovery-v1` + campos; la emite Gobierno o Banco (nunca Banco sobre un Gobierno), vence a las 24 h y es de un solo uso.
+- El dispositivo nuevo crea llaves nuevas (`deviceId` nuevo), envía `member.recover.request` con el grant + su `Member` al invitador; solo el invitador del grant lo procesa: valida firma/expiración/rol, emite `member.recover` (remap del `deviceId` anterior al nuevo en todo el estado, conservando rol, ficha, saldos, multas, trabajos e historial) y un `state.sync` privado al dispositivo nuevo.
+- Un dispositivo que espera `state.sync` (invitado o recuperado) solo acepta el bootstrap si viene del `inviterDeviceId`/`inviterSigPubKey` esperado. Tras la recuperación, los eventos del dispositivo anterior se descartan porque su clave ya no coincide con el miembro activo.
+
 ## Sobre de evento
 
 ```json

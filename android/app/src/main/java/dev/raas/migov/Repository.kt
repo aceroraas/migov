@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.IOException
 import java.security.MessageDigest
@@ -26,6 +27,15 @@ import java.time.ZoneId
 import java.time.LocalDate
 
 enum class RelayStatus { UNKNOWN, ONLINE, OFFLINE }
+
+/** A state change waiting for the local impact confirmation / approval PIN. */
+data class PendingChange(
+    val type: String,
+    val payload: JsonObject,
+    val title: String,
+    val impacts: List<String>,
+    val confirmLabel: String = ""
+)
 
 data class UiState(
     val ready: Boolean = false,
@@ -36,7 +46,8 @@ data class UiState(
     val syncing: Boolean = false,
     val flash: String? = null,
     val flashOk: Boolean = true,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val pendingChange: PendingChange? = null
 ) {
     val identity: DeviceIdentity? get() = data.identity
     val state: CountryState? get() = data.state
@@ -63,6 +74,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     private var flash: String? = null
     private var flashOk = true
     private var lastError: String? = null
+    private var pendingChange: PendingChange? = null
+    private var lastInboxCount = 0
     private val deferredAttempts = mutableMapOf<String, Int>()
 
     private val _ui = MutableStateFlow(UiState())
@@ -86,7 +99,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             syncing = syncing,
             flash = flash,
             flashOk = flashOk,
-            lastError = lastError
+            lastError = lastError,
+            pendingChange = pendingChange
         )
     }
 
@@ -119,7 +133,14 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             val hasIdentity = mutex.withLock { data.identity != null && unlocked }
             if (hasIdentity) {
                 syncOnce()
-                delay(if (relayStatus == RelayStatus.ONLINE) 5000 else 10000)
+                val waitingForState = mutex.withLock { data.state == null }
+                val delayMs: Long = when {
+                    waitingForState && relayStatus == RelayStatus.ONLINE -> 2500L
+                    waitingForState -> 5000L
+                    relayStatus == RelayStatus.ONLINE -> 5000L
+                    else -> 10000L
+                }
+                delay(delayMs)
             } else {
                 delay(10000)
             }
@@ -149,6 +170,165 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 data = data.copy(language = lang)
                 persistLocked()
                 publish()
+            }
+        }
+    }
+
+    /** Remembers that the local user already read the first-time guide of a module. */
+    fun markGuideSeen(id: String) {
+        if (id.isBlank()) return
+        scope.launch {
+            mutex.withLock {
+                ensureLoadedLockedOnly()
+                if (id !in data.seenGuides) {
+                    data = data.copy(seenGuides = (data.seenGuides + id).takeLast(100))
+                    persistLocked()
+                    publish()
+                }
+            }
+        }
+    }
+
+    /**
+     * Local approval preference for sensitive changes:
+     * CONFIRM = show impact + one tap; PIN = show impact + re-enter PIN; AUTO = permit without asking.
+     */
+    fun setApprovalMode(mode: String) {
+        if (mode != "CONFIRM" && mode != "PIN" && mode != "AUTO") return
+        scope.launch {
+            mutex.withLock {
+                ensureLoadedLockedOnly()
+                if (mode == "PIN" && secrets?.pinHash.isNullOrBlank()) {
+                    setFlashLocked("no_pin_set", false)
+                    return@withLock
+                }
+                data = data.copy(approvalMode = mode)
+                persistLocked()
+                setFlashLocked("saved", true)
+            }
+        }
+    }
+
+    /** Clears first-visit guide flags so every module shows its guide again. */
+    fun resetGuides() {
+        scope.launch {
+            mutex.withLock {
+                ensureLoadedLockedOnly()
+                data = data.copy(seenGuides = emptyList())
+                persistLocked()
+                setFlashLocked("saved", true)
+            }
+        }
+    }
+
+    private fun approvalPinRequiredLocked(): Boolean =
+        data.approvalMode == "PIN" && !secrets?.pinHash.isNullOrBlank()
+
+    fun isApprovalPinRequired(): Boolean = approvalPinRequiredLocked()
+
+    fun verifyApprovalPin(pin: String): Boolean {
+        val stored = secrets?.pinHash.orEmpty()
+        return stored.isBlank() || pinMatches(pin, stored)
+    }
+
+    private fun localMemberLocked(): Member? {
+        val meId = data.identity?.deviceId ?: return null
+        return data.state?.members?.firstOrNull { it.deviceId == meId && it.active }
+    }
+
+    private fun dualGovNoticeLocked(type: String): String? {
+        val st = data.state ?: return null
+        val me = localMemberLocked() ?: return null
+        if (me.role != Roles.GOVERNMENT) return null
+        if (st.members.count { it.role == Roles.GOVERNMENT && it.active } < 2) return null
+        if (type !in DUAL_GOV_REVIEW_TYPES) return null
+        return if (data.language == "pt") {
+            "Há 2 membros do Governo: este MVP registra a sua assinatura e o outro membro pode revisar no Histórico; a dupla assinatura automática virá numa próxima versão."
+        } else {
+            "Hay 2 miembros de Gobierno: este MVP registra tu firma y el otro miembro puede revisarlo en el Historial; la doble firma automática llegará en una próxima versión."
+        }
+    }
+
+    /**
+     * Every screen submits state changes through here. With approvalMode=CONFIRM/PIN the change
+     * is held and MainScreen shows the impact confirmation (asking for the approval PIN when needed).
+     * With approvalMode=AUTO ("Permitir") it is applied immediately.
+     */
+    fun proposeChange(
+        type: String,
+        payload: JsonObject,
+        title: String,
+        impacts: List<String>,
+        confirmLabel: String = ""
+    ) {
+        scope.launch {
+            var auto = false
+            val err = mutex.withLock {
+                ensureLoadedLockedOnly()
+                val me = localMemberLocked()
+                when {
+                    data.state == null -> "not_joined"
+                    me == null -> "forbidden_or_status"
+                    me.role == Roles.OBSERVER -> "forbidden"
+                    data.approvalMode == "AUTO" -> {
+                        auto = true
+                        sendLocked(type, payload)
+                    }
+                    else -> {
+                        val notice = dualGovNoticeLocked(type)
+                        pendingChange = PendingChange(
+                            type = type,
+                            payload = payload,
+                            title = title,
+                            impacts = impacts + listOfNotNull(notice),
+                            confirmLabel = confirmLabel
+                        )
+                        publish()
+                        null
+                    }
+                }
+            }
+            if (err != null) {
+                flashAsync(err, false)
+            } else if (auto) {
+                flashAsync("saved", true)
+                syncOnce()
+            }
+        }
+    }
+
+    fun confirmPendingChange(pin: String? = null) {
+        scope.launch {
+            var sent = false
+            val err = mutex.withLock {
+                ensureLoadedLockedOnly()
+                val pc = pendingChange ?: return@withLock "rejected"
+                if (data.approvalMode == "PIN" && !pinMatches(pin.orEmpty(), secrets?.pinHash.orEmpty())) {
+                    return@withLock "wrong_pin"
+                }
+                pendingChange = null
+                val e = sendLocked(pc.type, pc.payload)
+                if (e != null) publish()
+                sent = e == null
+                e
+            }
+            if (err != null) {
+                flashAsync(err, false)
+            } else if (sent) {
+                flashAsync("saved", true)
+                syncOnce()
+            }
+        }
+    }
+
+    fun cancelPendingChange() {
+        scope.launch {
+            mutex.withLock {
+                if (pendingChange != null) {
+                    pendingChange = null
+                    if (flash != null && !flashOk && flash == "wrong_pin") flash = null
+                    publish()
+                }
             }
         }
     }
@@ -411,12 +591,84 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                     events = listOf(StoredEvent(env, false)),
                     seenEventIds = listOf(eventId),
                     appliedEventIds = emptyList(),
-                    seq = 1
+                    seq = 1,
+                    expectedInviterId = invite.inviterDeviceId,
+                    expectedInviterSigPubKey = invite.inviterSigPubKey,
+                    pendingMode = "JOIN"
                 )
                 unlocked = true
                 pinError = false
                 persistLocked()
                 setFlashLocked("join_requested", true)
+                null
+            }
+            if (error != null) flashAsync(error, false) else syncOnce()
+        }
+    }
+
+    /**
+     * Recovery on a brand-new device: scans a signed RecoveryGrant from an authorized member
+     * (Government or Bank), creates fresh local keys and sends a recovery request. The inviter
+     * rotates the member's keys and pushes a private state snapshot; the sync loop downloads it
+     * automatically without any extra taps.
+     */
+    fun joinWithRecovery(grantText: String, pin: String) {
+        scope.launch {
+            val error = mutex.withLock {
+                ensureLoadedLockedOnly()
+                if (data.identity != null) return@withLock "already_has_identity"
+                val grant = decodeRecoveryGrant(grantText) ?: return@withLock "invalid_recovery"
+                val now = System.currentTimeMillis()
+                if (grant.expiresAt in 1..now) return@withLock "recovery_expired"
+                if (grant.memberRole !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) {
+                    return@withLock "invalid_recovery"
+                }
+                if (!isValidPin(pin)) return@withLock "invalid_pin"
+                val (identity, sec) = generateIdentity(grant.countryId, grant.memberName, grant.memberRole, pin)
+                secrets = sec
+                val newMember = Member(
+                    deviceId = identity.deviceId,
+                    name = grant.memberName,
+                    role = grant.memberRole,
+                    sigPubKey = identity.sigPubKey,
+                    encPubKey = identity.encPubKey,
+                    joinedAt = now,
+                    active = true
+                )
+                val eventId = newEventId()
+                val payload = buildJsonObject {
+                    put("grant", AppJson.parseToJsonElement(AppJson.encodeToString(grant)))
+                    put("member", AppJson.parseToJsonElement(AppJson.encodeToString(newMember)))
+                }
+                val env = buildEnvelope(
+                    eventId = eventId,
+                    countryId = grant.countryId,
+                    senderDeviceId = identity.deviceId,
+                    sigSeed = Crypto.unb64(sec.sigSeedB64),
+                    sigPubB64 = identity.sigPubKey,
+                    seq = 1,
+                    type = "member.recover.request",
+                    payloadJson = payload.toString(),
+                    recipientEncPubs = mapOf(grant.inviterDeviceId to grant.inviterEncPubKey),
+                    createdAt = now
+                )
+                data = AppData(
+                    identity = identity,
+                    relayUrl = grant.relayUrl.ifBlank { data.relayUrl },
+                    language = data.language,
+                    state = null,
+                    events = listOf(StoredEvent(env, false)),
+                    seenEventIds = listOf(eventId),
+                    appliedEventIds = emptyList(),
+                    seq = 1,
+                    expectedInviterId = grant.inviterDeviceId,
+                    expectedInviterSigPubKey = grant.inviterSigPubKey,
+                    pendingMode = "RECOVER"
+                )
+                unlocked = true
+                pinError = false
+                persistLocked()
+                setFlashLocked("recovery_requested", true)
                 null
             }
             if (error != null) flashAsync(error, false) else syncOnce()
@@ -447,6 +699,52 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         signInvite(unsigned, Crypto.unb64(sec.sigSeedB64))
     }
 
+    /** Creates a signed, single-use, 24 h recovery QR/code for an existing non-settled member. */
+    suspend fun createRecoveryGrant(memberId: String): RecoveryGrant? = mutex.withLock {
+        ensureLoadedLockedOnly()
+        val id = data.identity ?: return@withLock null
+        val sec = secrets ?: return@withLock null
+        val st = data.state ?: return@withLock null
+        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@withLock null
+        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null
+        val target = st.members.firstOrNull { it.deviceId == memberId && it.active && !it.settled } ?: return@withLock null
+        if (target.deviceId == me.deviceId) return@withLock null
+        if (me.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@withLock null
+        val unsigned = RecoveryGrant(
+            grantId = newInviteId(),
+            countryId = st.countryId,
+            memberId = target.deviceId,
+            memberName = target.name,
+            memberRole = target.role,
+            inviterDeviceId = id.deviceId,
+            inviterName = id.name,
+            inviterSigPubKey = id.sigPubKey,
+            inviterEncPubKey = id.encPubKey,
+            relayUrl = data.relayUrl,
+            expiresAt = System.currentTimeMillis() + 24L * 3600 * 1000
+        )
+        signRecoveryGrant(unsigned, Crypto.unb64(sec.sigSeedB64))
+    }
+
+    /** Deterministically closes finished months (oldest first) without asking for approval. */
+    fun closePendingMonths() {
+        scope.launch {
+            val err = mutex.withLock {
+                ensureLoadedLockedOnly()
+                val st = data.state ?: return@withLock "not_joined"
+                val months = Reducer.pendingCloseMonths(st, System.currentTimeMillis())
+                if (months.isEmpty()) return@withLock null
+                var firstErr: String? = null
+                for (m in months) {
+                    val e = sendLocked("month.close", jsonObj("month" to m))
+                    if (e != null && firstErr == null) firstErr = e
+                }
+                firstErr
+            }
+            if (err != null) flashAsync(err, false) else syncOnce()
+        }
+    }
+
     fun resetDevice() {
         scope.launch {
             mutex.withLock {
@@ -459,6 +757,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 relayStatus = RelayStatus.UNKNOWN
                 lastError = null
                 flash = null
+                pendingChange = null
                 deferredAttempts.clear()
                 loaded = true
                 publish()
@@ -468,12 +767,18 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
 
     // ---- state-changing events -------------------------------------------
 
+    /**
+     * Low-level send used by callers that already went through impact confirmation
+     * (or for harmless self-service actions). Prefer [proposeChange] in screens so the
+     * user's approval mode (Confirmar / PIN / Permitir) is respected.
+     */
     fun sendEvent(type: String, payload: JsonObject) {
         scope.launch {
             val err = mutex.withLock { sendLocked(type, payload) }
             if (err != null) {
                 flashAsync(err, false)
             } else {
+                flashAsync("saved", true)
                 syncOnce()
             }
         }
@@ -661,6 +966,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             }
         }
         val events = resp?.events ?: return err ?: "inbox_failed"
+        lastInboxCount = events.size
         val ackIds = mutableListOf<String>()
         var changed = false
         var stateChanged = false
@@ -717,16 +1023,63 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 continue
             }
 
+            if (env.type == "member.recover.request") {
+                if (data.state == null) {
+                    val n = (deferredAttempts[env.eventId] ?: 0) + 1
+                    deferredAttempts[env.eventId] = n
+                    if (n <= 8) continue
+                    markSeenLocked(env.eventId)
+                    ackIds += env.eventId
+                    changed = true
+                    continue
+                }
+                deferredAttempts.remove(env.eventId)
+                handleRecoveryRequestLocked(env, payloadObj)
+                markSeenLocked(env.eventId)
+                ackIds += env.eventId
+                changed = true
+                continue
+            }
+
             val current = data.state
             if (current == null) {
                 if (env.type != "state.sync" && env.type != "country.create") {
                     // Wait for the state snapshot; do not ACK so it is redelivered.
                     continue
                 }
+                if (env.type == "state.sync") {
+                    val expId = data.expectedInviterId
+                    val expKey = data.expectedInviterSigPubKey
+                    if (expId.isNotBlank() && env.senderDeviceId != expId) {
+                        // Only the inviter who issued our invite/recovery grant may bootstrap us.
+                        markSeenLocked(env.eventId)
+                        ackIds += env.eventId
+                        changed = true
+                        continue
+                    }
+                    if (expKey.isNotBlank() && env.senderPubKey != expKey) {
+                        markSeenLocked(env.eventId)
+                        ackIds += env.eventId
+                        changed = true
+                        continue
+                    }
+                }
+                if (env.type == "country.create" && data.expectedInviterId.isNotBlank()) {
+                    // A joiner/recovering device must bootstrap from state.sync, never an arbitrary country.
+                    markSeenLocked(env.eventId)
+                    ackIds += env.eventId
+                    changed = true
+                    continue
+                }
                 val input = EventInput(env.eventId, env.countryId, env.senderDeviceId, env.createdAt, env.type, payloadObj)
                 val out = Reducer.reduce(null, input)
                 if (out.applied) {
-                    data = data.copy(state = out.state)
+                    data = data.copy(
+                        state = out.state,
+                        expectedInviterId = "",
+                        expectedInviterSigPubKey = "",
+                        pendingMode = ""
+                    )
                     stateChanged = true
                     changed = true
                     deferredAttempts.remove(env.eventId)
@@ -743,6 +1096,29 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                         changed = true
                     }
                 }
+                continue
+            }
+
+            // Every non-bootstrap event must come from a current active member AND be signed
+            // with that member's registered key. This blocks revoked/old devices after recovery.
+            val senderMember = current.members.firstOrNull { it.deviceId == env.senderDeviceId && it.active }
+            if (senderMember == null) {
+                // The inviter's `member.added` may still be on its way; defer briefly.
+                val n = (deferredAttempts[env.eventId] ?: 0) + 1
+                deferredAttempts[env.eventId] = n
+                if (n <= 8) continue
+                deferredAttempts.remove(env.eventId)
+                markSeenLocked(env.eventId)
+                ackIds += env.eventId
+                changed = true
+                continue
+            }
+            if (senderMember.sigPubKey != env.senderPubKey) {
+                // Key rotated by recovery or forged sender: consume and drop silently.
+                deferredAttempts.remove(env.eventId)
+                markSeenLocked(env.eventId)
+                ackIds += env.eventId
+                changed = true
                 continue
             }
 
@@ -887,7 +1263,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             // has history; trim purely historical display lists for the newcomer.
             val snapshot = newState.copy(
                 ledger = newState.ledger.takeLast(300),
-                monthlySummaries = newState.monthlySummaries.takeLast(24)
+                monthlySummaries = newState.monthlySummaries.takeLast(24),
+                monthTrackers = newState.monthTrackers.entries.sortedBy { it.key }.takeLast(24).associate { it.key to it.value }
             )
             val syncPayload = buildJsonObject {
                 put("state", AppJson.parseToJsonElement(AppJson.encodeToString(snapshot)))
@@ -911,6 +1288,107 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         if (result.isFailure) return
     }
 
+    /**
+     * Processes a scanned recovery grant on the inviter's device (Government or Bank):
+     * rotates the target member's keys, keeps role/balances/history, sends `member.recover`
+     * to everyone (including the old device, so it learns it was revoked) and a private
+     * `state.sync` snapshot to the new device.
+     */
+    private fun handleRecoveryRequestLocked(env: Envelope, payload: JsonObject) {
+        val st = data.state ?: return
+        val id = data.identity ?: return
+        val sec = secrets ?: return
+        runCatching {
+            val grantEl = payload["grant"] ?: return@runCatching
+            val memberEl = payload["member"] ?: return@runCatching
+            val grant = AppJson.decodeFromString<RecoveryGrant>(grantEl.toString())
+            val incoming = AppJson.decodeFromString<Member>(memberEl.toString())
+            if (!verifyRecoveryGrant(grant)) return@runCatching
+            if (grant.countryId != st.countryId) return@runCatching
+            if (grant.inviterDeviceId != id.deviceId) return@runCatching
+            if (grant.inviterSigPubKey != id.sigPubKey) return@runCatching
+            if (grant.expiresAt in 1..System.currentTimeMillis()) return@runCatching
+            if (grant.grantId in data.usedRecoveryIds) return@runCatching
+            if (incoming.deviceId != env.senderDeviceId) return@runCatching
+            if (incoming.sigPubKey != env.senderPubKey) return@runCatching
+            if (Crypto.deviceIdFromSigPub(incoming.sigPubKey) != incoming.deviceId) return@runCatching
+            val inviter = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@runCatching
+            if (inviter.role != Roles.GOVERNMENT && inviter.role != Roles.BANK) return@runCatching
+            val target = st.members.firstOrNull { it.deviceId == grant.memberId && it.active && !it.settled }
+                ?: return@runCatching
+            if (target.deviceId == inviter.deviceId) return@runCatching
+            if (target.role != grant.memberRole) return@runCatching
+            if (inviter.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@runCatching
+            if (incoming.role != target.role) return@runCatching
+            if (incoming.deviceId == target.deviceId) return@runCatching
+            if (st.members.any { it.deviceId == incoming.deviceId }) return@runCatching
+            if (st.members.any { it.sigPubKey == incoming.sigPubKey || it.encPubKey == incoming.encPubKey }) {
+                return@runCatching
+            }
+            val now = System.currentTimeMillis()
+            val recoverEventId = newEventId()
+            val recoverPayload = buildJsonObject {
+                put("oldDeviceId", target.deviceId)
+                put("member", AppJson.parseToJsonElement(AppJson.encodeToString(incoming)))
+            }
+            val input = EventInput(recoverEventId, st.countryId, id.deviceId, now, "member.recover", recoverPayload)
+            val outcome = Reducer.reduce(st, input)
+            if (!outcome.applied) return@runCatching
+            val newState = outcome.state ?: return@runCatching
+            val seqRecover = data.seq + 1
+            // Include the old device's key so it receives `member.recover` and learns it was revoked.
+            val recipients = newState.members.associate { it.deviceId to it.encPubKey } + (target.deviceId to target.encPubKey)
+            val envRecover = buildLocalEnvelope(id, sec, recoverEventId, "member.recover", recoverPayload, recipients, seqRecover, now)
+            val syncEventId = newEventId()
+            val snapshot = newState.copy(
+                ledger = newState.ledger.takeLast(300),
+                monthlySummaries = newState.monthlySummaries.takeLast(24),
+                monthTrackers = newState.monthTrackers.entries.sortedBy { it.key }.takeLast(24).associate { it.key to it.value }
+            )
+            val syncPayload = buildJsonObject {
+                put("state", AppJson.parseToJsonElement(AppJson.encodeToString(snapshot)))
+            }
+            val envSync = buildLocalEnvelope(
+                id, sec, syncEventId, "state.sync", syncPayload,
+                mapOf(incoming.deviceId to incoming.encPubKey), seqRecover + 1, now
+            )
+            data = data.copy(
+                state = newState,
+                seq = seqRecover + 1,
+                events = data.events + StoredEvent(envRecover, false) + StoredEvent(envSync, false),
+                seenEventIds = (data.seenEventIds + recoverEventId + syncEventId).takeLast(3000),
+                appliedEventIds = (data.appliedEventIds + recoverEventId).takeLast(3000),
+                usedRecoveryIds = (data.usedRecoveryIds + grant.grantId).takeLast(500)
+            )
+            persistLocked()
+            publish()
+        }
+        // Invalid recovery requests are consumed silently.
+    }
+
+    /**
+     * Bank closes finished months deterministically when online. No vote is required:
+     * closing only applies rules already signed and snapshots budget/committed/cash.
+     */
+    private fun autoClosePendingMonthsLocked(): Boolean {
+        val st = data.state ?: return false
+        val me = localMemberLocked() ?: return false
+        if (me.role != Roles.BANK) return false
+        if (lastInboxCount >= 100) return false
+        val now = System.currentTimeMillis()
+        val months = Reducer.pendingCloseMonths(st, now)
+        if (months.isEmpty()) return false
+        var sentAny = false
+        for (m in months.take(24)) {
+            val cur = data.state ?: break
+            if (!Reducer.pendingCloseMonths(cur, now).contains(m)) continue
+            if (sendLocked("month.close", jsonObj("month" to m)) == null) {
+                sentAny = true
+            } else break
+        }
+        return sentAny
+    }
+
     private suspend fun syncLocked() {
         ensureLoadedLockedOnly()
         if (data.identity == null || !unlocked) return
@@ -924,9 +1402,13 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 return
             }
             relayStatus = RelayStatus.ONLINE
+            lastInboxCount = 0
             var err: String? = ensureRegisteredLocked()
             if (err == null) err = flushOutboxLocked()
             if (err == null) err = pollInboxLocked()
+            if (err == null && autoClosePendingMonthsLocked()) {
+                err = flushOutboxLocked()
+            }
             if (err == "server_down") {
                 relayStatus = RelayStatus.OFFLINE
                 lastError = "server_down"
@@ -1022,6 +1504,12 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             "job_not_found", "fine_not_found", "request_not_found", "transfer_not_found",
             "instance_not_found", "author_not_member", "invalid_status", "not_in_appeal",
             "blocking_fine", "minor_not_found"
+        )
+
+        /** Government changes that, with 2 active Government members, deserve a second review. */
+        val DUAL_GOV_REVIEW_TYPES = setOf(
+            "budget.approve", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
+            "retribution.set", "member.role.set", "member.recover"
         )
     }
 }

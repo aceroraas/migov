@@ -8,6 +8,24 @@ object Roles {
     const val BANK = "BANK"
     const val OBSERVER = "OBSERVER"
     const val MINOR = "MINOR"
+
+    /**
+     * Role-based module visibility:
+     * - Government: every module.
+     * - Bank: its own Bank module plus shared economy modules (read/write only where its role acts).
+     * - Observer: read-only audit view of the country: Home, Members, Ledger and Settings only;
+     *   no jobs, fines, payments or transfers, and no write actions (aggregate cash/budget only).
+     * - Minor: personal economy modules only (no Members, no general Ledger, no authority tabs).
+     */
+    fun canSeeModule(role: String, module: String): Boolean = when (role) {
+        GOVERNMENT -> true
+        BANK -> module in setOf("home", "bank", "jobs", "fines", "payments", "transfers", "members", "ledger", "settings")
+        OBSERVER -> module in setOf("home", "members", "ledger", "settings")
+        MINOR -> module in setOf("home", "jobs", "fines", "payments", "transfers", "settings")
+        else -> module == "home" || module == "settings"
+    }
+
+    fun isReadOnly(role: String): Boolean = role == OBSERVER
 }
 
 object FineStatus {
@@ -171,7 +189,21 @@ data class MinorMonthStats(
 @Serializable
 data class MonthTracker(
     val month: String,
-    val perMinor: Map<String, MinorMonthStats> = emptyMap()
+    val perMinor: Map<String, MinorMonthStats> = emptyMap(),
+    val cashInCents: Long = 0,
+    val cashOutCents: Long = 0
+)
+
+/** Government-approved spending plan for a month. Informational snapshot: approving never moves money. */
+@Serializable
+data class BudgetPlan(
+    val month: String,
+    val approvedAt: Long,
+    val approvedBy: String,
+    val availableAtApprovalCents: Long,
+    val committedAtApprovalCents: Long,
+    val projectedIncomeCents: Long = 0,
+    val note: String = ""
 )
 
 @Serializable
@@ -193,7 +225,12 @@ data class MonthSummary(
     val closedAt: Long,
     val closedBy: String,
     val perMinor: List<MinorMonthSummary>,
-    val retributionPaidCents: Long = 0
+    val retributionPaidCents: Long = 0,
+    // Accounting snapshot taken when the month is closed. Unspent available budget carries over automatically.
+    val budgetAvailableCents: Long = 0,
+    val budgetCommittedCents: Long = 0,
+    val cajaCents: Long = 0,
+    val approvedMonth: String = ""
 )
 
 @Serializable
@@ -223,6 +260,7 @@ data class CountryState(
     val budgetAvailableCents: Long = 0,
     val budgetCommittedCents: Long = 0,
     val approvedMonth: String = "",
+    val budgetPlans: Map<String, BudgetPlan> = emptyMap(),
     val ratePpm: Long = 1_000_000,
     val pendingRate: PendingRate? = null,
     val taxBps: Long = 1000,

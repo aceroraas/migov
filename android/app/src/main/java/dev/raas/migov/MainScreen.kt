@@ -55,18 +55,20 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
     val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId }
     val role = me?.role ?: ui.identity?.role ?: Roles.OBSERVER
 
-    val tabs = buildList {
-        add(TabSpec("home", t(lang, "Inicio", "Início"), Icons.Default.Home))
-        add(TabSpec("jobs", t(lang, "Trabajos", "Trabalhos"), Icons.Default.Build))
-        add(TabSpec("fines", t(lang, "Multas", "Multas"), Icons.Default.Warning))
-        add(TabSpec("payments", t(lang, "Pagos", "Pagamentos"), Icons.AutoMirrored.Filled.Send))
-        add(TabSpec("transfers", t(lang, "Transferir", "Transferir"), Icons.Default.SwapHoriz))
-        if (role == Roles.BANK) add(TabSpec("bank", t(lang, "Banco", "Banco"), Icons.Default.AccountBalance))
-        if (role == Roles.GOVERNMENT) add(TabSpec("gov", t(lang, "Gobierno", "Governo"), Icons.Default.AccountBalanceWallet))
-        add(TabSpec("members", t(lang, "Miembros", "Membros"), Icons.Default.Groups))
-        add(TabSpec("ledger", t(lang, "Historial", "Histórico"), Icons.AutoMirrored.Filled.List))
-        add(TabSpec("settings", t(lang, "Ajustes", "Ajustes"), Icons.Default.Settings))
-    }
+    val readOnly = Roles.isReadOnly(role)
+    val allTabs = listOf(
+        TabSpec("home", t(lang, "Inicio", "Início"), Icons.Default.Home),
+        TabSpec("jobs", t(lang, "Trabajos", "Trabalhos"), Icons.Default.Build),
+        TabSpec("fines", t(lang, "Multas", "Multas"), Icons.Default.Warning),
+        TabSpec("payments", t(lang, "Pagos", "Pagamentos"), Icons.AutoMirrored.Filled.Send),
+        TabSpec("transfers", t(lang, "Transferir", "Transferir"), Icons.Default.SwapHoriz),
+        TabSpec("bank", t(lang, "Banco", "Banco"), Icons.Default.AccountBalance),
+        TabSpec("gov", t(lang, "Gobierno", "Governo"), Icons.Default.AccountBalanceWallet),
+        TabSpec("members", t(lang, "Miembros", "Membros"), Icons.Default.Groups),
+        TabSpec("ledger", t(lang, "Historial", "Histórico"), Icons.AutoMirrored.Filled.List),
+        TabSpec("settings", t(lang, "Ajustes", "Ajustes"), Icons.Default.Settings)
+    )
+    val tabs = allTabs.filter { Roles.canSeeModule(role, it.id) }
     var selectedId by rememberSaveable { mutableStateOf("home") }
     LaunchedEffect(role) {
         if (tabs.none { it.id == selectedId }) selectedId = "home"
@@ -97,7 +99,7 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                roleName(lang, role),
+                                roleName(lang, role) + if (readOnly) " · " + t(lang, "solo lectura", "somente leitura") else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -159,6 +161,20 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (readOnly) {
+                Surface(color = toneContainer(Tone.WARNING), contentColor = toneContent(Tone.WARNING), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        t(
+                            lang,
+                            "Observador · solo lectura: revisas y auditas todo, pero no puedes aprobar, pagar ni modificar.",
+                            "Observador · somente leitura: você revisa e audita tudo, mas não pode aprovar, pagar nem modificar."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
+            }
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 when (selectedId) {
                     "home" -> HomeScreen(ui, lang)
@@ -175,5 +191,16 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
         }
+    }
+
+    ui.pendingChange?.let { pc ->
+        ApprovalHost(
+            pending = pc,
+            lang = lang,
+            pinRequired = ui.data.approvalMode == "PIN",
+            wrongPin = ui.flash == "wrong_pin" && !ui.flashOk,
+            onConfirm = { pin -> repo.confirmPendingChange(pin) },
+            onCancel = { repo.cancelPendingChange() }
+        )
     }
 }

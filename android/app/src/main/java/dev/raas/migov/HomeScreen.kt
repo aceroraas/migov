@@ -135,15 +135,34 @@ fun HomeScreen(ui: UiState, lang: String) {
                         if (st.approvedMonth == month) t(lang, "Aprobado", "Aprovado") else t(lang, "Sin aprobar", "Não aprovado"),
                         emphasize = st.approvedMonth != month
                     )
+                    InfoRow(t(lang, "Presupuesto disponible", "Orçamento disponível"), fmtMoney(st.budgetAvailableCents, st.currency))
+                    InfoRow(t(lang, "Presupuesto comprometido", "Orçamento comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
                     if (role != Roles.BANK) {
                         InfoRow(t(lang, "Caja real", "Caixa real"), fmtMoney(st.cajaCents, st.currency))
                         InfoRow(t(lang, "Cobertura", "Cobertura"), coverageText)
                     }
                 }
             }
+            item {
+                NoticeTip(
+                    if (role == Roles.OBSERVER) {
+                        t(
+                            lang,
+                            "Como Observador solo ves totales del país (caja real y presupuesto) y puedes auditar miembros e historial en modo lectura. No operas trabajos, multas, pagos ni transferencias.",
+                            "Como Observador você só vê totais do país (caixa real e orçamento) e pode auditar membros e histórico em modo leitura. Não opera trabalhos, multas, pagamentos nem transferências."
+                        )
+                    } else {
+                        t(
+                            lang,
+                            "Presupuesto: el Banco registra el dinero real (caja IN) y se convierte al presupuesto disponible del mes; Gobierno solo aprueba el plan (no mueve dinero). Lo no gastado arrastra al mes siguiente. El día 1 el Banco cierra el mes anterior automáticamente.",
+                            "Orçamento: o Banco registra o dinheiro real (caixa IN) e ele é convertido no orçamento disponível do mês; Governo só aprova o plano (não move dinheiro). O que não for gasto passa para o mês seguinte. No dia 1 o Banco fecha o mês anterior automaticamente."
+                        )
+                    }
+                )
+            }
         }
 
-        item {
+        if (role != Roles.OBSERVER) item {
             SectionCard(title = t(lang, "Últimos movimientos", "Últimos movimentos")) {
                 val recent = st.ledger.takeLast(6).reversed()
                 if (recent.isEmpty()) {
@@ -174,28 +193,36 @@ fun HomeScreen(ui: UiState, lang: String) {
             }
             items(summaries, key = { it.month }) { s ->
                 SectionCard(title = "${s.month} · " + t(lang, "cerrado", "fechado") + " ${fmtTime(s.closedAt)}") {
-                    s.perMinor.forEach { m ->
-                        Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                            Text(m.name, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                t(lang, "Bruto ", "Bruto ") + fmtMoney(m.grossCents, st.currency) +
-                                    " · " + t(lang, "impuesto ", "imposto ") + fmtMoney(m.taxCents, st.currency) +
-                                    " · " + t(lang, "manutención ", "manutenção ") + fmtMoney(m.maintenanceCents, st.currency),
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                            Text(
-                                t(lang, "Neto acreditado ", "Líquido creditado ") + fmtMoney(m.freeCreditedCents, st.currency) +
-                                    " · " + t(lang, "multas ", "multas ") + m.finesCreated +
-                                    " · " + t(lang, "deuda ", "dívida ") + fmtMoney(m.debtAtCloseCents, st.currency) +
-                                    " · " + t(lang, "retribución ", "retribuição ") + fmtMoney(m.retributionCents, st.currency),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    if (role == Roles.OBSERVER) {
+                        InfoRow(t(lang, "Bruto total", "Bruto total"), fmtMoney(s.perMinor.sumOf { it.grossCents }, st.currency))
+                        InfoRow(t(lang, "Impuesto total", "Imposto total"), fmtMoney(s.perMinor.sumOf { it.taxCents }, st.currency))
+                        InfoRow(t(lang, "Manutención total", "Manutenção total"), fmtMoney(s.perMinor.sumOf { it.maintenanceCents }, st.currency))
+                    } else {
+                        s.perMinor.forEach { m ->
+                            Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                                Text(m.name, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    t(lang, "Bruto ", "Bruto ") + fmtMoney(m.grossCents, st.currency) +
+                                        " · " + t(lang, "impuesto ", "imposto ") + fmtMoney(m.taxCents, st.currency) +
+                                        " · " + t(lang, "manutención ", "manutenção ") + fmtMoney(m.maintenanceCents, st.currency),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    t(lang, "Neto acreditado ", "Líquido creditado ") + fmtMoney(m.freeCreditedCents, st.currency) +
+                                        " · " + t(lang, "multas ", "multas ") + m.finesCreated +
+                                        " · " + t(lang, "deuda ", "dívida ") + fmtMoney(m.debtAtCloseCents, st.currency) +
+                                        " · " + t(lang, "retribución ", "retribuição ") + fmtMoney(m.retributionCents, st.currency),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                     if (s.retributionPaidCents > 0) {
                         InfoRow(t(lang, "Retribución pagada", "Retribuição paga"), fmtMoney(s.retributionPaidCents, st.currency))
                     }
+                    InfoRow(t(lang, "Presupuesto disponible al cierre", "Orçamento disponível no fechamento"), fmtMoney(s.budgetAvailableCents, st.currency))
+                    InfoRow(t(lang, "Caja real al cierre", "Caixa real no fechamento"), fmtMoney(s.cajaCents, st.currency))
                 }
             }
         }

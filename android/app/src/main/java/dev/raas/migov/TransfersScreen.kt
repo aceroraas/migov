@@ -26,6 +26,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
+private fun transfersGuide(lang: String): List<String> = listOf(
+    t(
+        lang,
+        "Un menor pide transferir saldo a otro menor activo. Al pedirlo, el monto queda reservado y sale de su saldo libre; si se rechaza, vuelve.",
+        "Um menor pede para transferir saldo a outro menor ativo. Ao pedir, o valor fica reservado e sai do saldo livre; se for recusado, volta."
+    ),
+    t(
+        lang,
+        "Banco ejecuta o rechaza. Al ejecutar, el monto pasa al destinatario; si el destinatario debe multas, hasta 80% de lo recibido se descuenta para pagar esa deuda.",
+        "Banco executa ou recusa. Ao executar, o valor passa ao destinatário; se o destinatário deve multas, até 80% do recebido é descontado para pagar essa dívida."
+    ),
+    t(
+        lang,
+        "Las transferencias internas no cambian la caja real ni el presupuesto: solo mueven saldo entre menores. Exigen que el remitente no tenga multas bloqueantes.",
+        "As transferências internas não mudam o caixa real nem o orçamento: só movem saldo entre menores. Exigem que o remetente não tenha multas bloqueantes."
+    )
+)
+
 private fun transferTone(status: String): Tone = when (status) {
     "DONE" -> Tone.SUCCESS
     "REQUESTED" -> Tone.PRIMARY
@@ -49,6 +67,7 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
     var amountText by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
 
     val subtitle = when (role) {
         Roles.MINOR -> t(lang, "Envía saldo a otro menor; Banco lo ejecuta.", "Envie saldo para outro menor; Banco executa.")
@@ -69,7 +88,16 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
-            ModuleHeader(Icons.Default.SwapHoriz, t(lang, "Transferir", "Transferir"), subtitle)
+            ModuleHeader(Icons.Default.SwapHoriz, t(lang, "Transferir", "Transferir"), subtitle, onHelp = { showGuide = true })
+        }
+        item {
+            FirstTimeGuide(
+                title = t(lang, "Cómo funcionan las transferencias", "Como funcionam as transferências"),
+                lines = transfersGuide(lang).take(3),
+                lang = lang,
+                seen = "transfers" in ui.data.seenGuides,
+                onSeen = { repo.markGuideSeen("transfers") }
+            )
         }
         if (localError != null) {
             item { ErrorLine(localError) }
@@ -114,9 +142,22 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
                                         toId == null -> localError = t(lang, "Elige destinatario.", "Escolha o destinatário.")
                                         cents == null || cents <= 0 -> localError = t(lang, "Monto inválido.", "Valor inválido.")
                                         else -> {
-                                            repo.sendEvent(
-                                                "transfer.request",
-                                                jsonObj("id" to newEventId(), "toId" to toId, "amountCents" to cents)
+                                            val toName = memberOf(toId ?: "")?.name ?: shortId(toId ?: "")
+                                            repo.proposeChange(
+                                                type = "transfer.request",
+                                                payload = jsonObj("id" to newEventId(), "toId" to toId, "amountCents" to cents),
+                                                title = t(lang, "Transferir a $toName", "Transferir para $toName"),
+                                                impacts = listOf(
+                                                    t(
+                                                        lang,
+                                                        "Envías ${fmtMoney(cents, st.currency)} a $toName y se reservan de tu saldo libre (${fmtMoney(myAcc.freeCents, st.currency)} → ${fmtMoney((myAcc.freeCents - cents).coerceAtLeast(0L), st.currency)}).",
+                                                        "Você envia ${fmtMoney(cents, st.currency)} para $toName e eles ficam reservados do seu saldo livre (${fmtMoney(myAcc.freeCents, st.currency)} → ${fmtMoney((myAcc.freeCents - cents).coerceAtLeast(0L), st.currency)})."
+                                                    ),
+                                                    t(lang, "Banco debe ejecutarla; si la rechaza, el monto vuelve a tu saldo libre.", "Banco precisa executá-la; se recusar, o valor volta ao seu saldo livre."),
+                                                    t(lang, "No mueve dinero todavía. Si $toName debe multas, al ejecutarse se descuenta hasta 80% de lo recibido para esa deuda.", "Não move dinheiro ainda. Se $toName deve multas, ao executar desconta-se até 80% do recebido para essa dívida."),
+                                                    t(lang, "Queda firmada en el Historial.", "Fica assinada no Histórico.")
+                                                ),
+                                                confirmLabel = t(lang, "Solicitar transferencia", "Solicitar transferência")
                                             )
                                             amountText = ""
                                             toId = null
@@ -178,7 +219,26 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
                     Spacer(Modifier.height(8.dp))
                     PrimaryButton(
                         text = t(lang, "Ejecutar transferencia", "Executar transferência"),
-                        onClick = { repo.sendEvent("transfer.execute", jsonObj("id" to tr.id)) }
+                        onClick = {
+                            val toName = to?.name ?: shortId(tr.toId)
+                            val toDebt = Reducer.totalDebtCents(st, tr.toId)
+                            repo.proposeChange(
+                                type = "transfer.execute",
+                                payload = jsonObj("id" to tr.id),
+                                title = t(lang, "Ejecutar transferencia a $toName", "Executar transferência para $toName"),
+                                impacts = listOf(
+                                    t(lang, "Se transfieren ${fmtMoney(tr.amountCents, st.currency)} de ${from?.name ?: shortId(tr.fromId)} a $toName; se consume la reserva del remitente.", "Transferem-se ${fmtMoney(tr.amountCents, st.currency)} de ${from?.name ?: shortId(tr.fromId)} para $toName; consome-se a reserva do remetente."),
+                                    if (toDebt > 0) {
+                                        t(lang, "$toName debe ${fmtMoney(toDebt, st.currency)} en multas: se descontará hasta 80% de lo recibido (${fmtMoney(minOf(tr.amountCents * 80 / 100, toDebt), st.currency)}) para pagar esa deuda.", "$toName deve ${fmtMoney(toDebt, st.currency)} em multas: será descontado até 80% do recebido (${fmtMoney(minOf(tr.amountCents * 80 / 100, toDebt), st.currency)}) para pagar essa dívida.")
+                                    } else {
+                                        t(lang, "$toName no tiene deuda de multas: recibe el monto completo en su saldo libre.", "$toName não tem dívida de multas: recebe o valor completo no saldo livre.")
+                                    },
+                                    t(lang, "No cambia la caja real ni el presupuesto. Si el remitente tiene multa bloqueante, se rechaza y la reserva vuelve a él.", "Não muda o caixa real nem o orçamento. Se o remetente tiver multa bloqueante, é recusada e a reserva volta a ele."),
+                                    t(lang, "Queda firmada en el Historial.", "Fica assinada no Histórico.")
+                                ),
+                                confirmLabel = t(lang, "Ejecutar transferencia", "Executar transferência")
+                            )
+                        }
                     )
                     Spacer(Modifier.height(4.dp))
                     SecondaryButton(
@@ -190,7 +250,18 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
                                 confirmLabel = t(lang, "Rechazar", "Recusar")
                             ) { vals ->
                                 prompt = null
-                                repo.sendEvent("transfer.reject", jsonObj("id" to tr.id, "reason" to vals.getOrElse(0) { "" }.trim()))
+                                val reason = vals.getOrElse(0) { "" }.trim()
+                                repo.proposeChange(
+                                    type = "transfer.reject",
+                                    payload = jsonObj("id" to tr.id, "reason" to reason),
+                                    title = t(lang, "Rechazar transferencia", "Recusar transferência"),
+                                    impacts = listOf(
+                                        t(lang, "Rechazas la transferencia de ${fmtMoney(tr.amountCents, st.currency)} de ${from?.name ?: shortId(tr.fromId)} a ${to?.name ?: shortId(tr.toId)}.", "Você recusa a transferência de ${fmtMoney(tr.amountCents, st.currency)} de ${from?.name ?: shortId(tr.fromId)} para ${to?.name ?: shortId(tr.toId)}."),
+                                        t(lang, "La reserva de ${fmtMoney(tr.amountCents, st.currency)} vuelve al saldo libre del remitente.", "A reserva de ${fmtMoney(tr.amountCents, st.currency)} volta ao saldo livre do remetente."),
+                                        t(lang, "Motivo: ${reason.ifBlank { t(lang, "sin motivo", "sem motivo") }}. Queda en el Historial.", "Motivo: ${reason.ifBlank { t(lang, "sem motivo", "sem motivo") }}. Fica no Histórico.")
+                                    ),
+                                    confirmLabel = t(lang, "Rechazar transferencia", "Recusar transferência")
+                                )
                             }
                         }
                     )
@@ -199,4 +270,12 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
         }
     }
     prompt?.let { spec -> InputDialog(spec = spec, lang = lang, onDismiss = { prompt = null }) }
+    if (showGuide) {
+        GuideDialog(
+            title = t(lang, "Guía de transferencias", "Guia de transferências"),
+            lines = transfersGuide(lang),
+            lang = lang,
+            onDismiss = { showGuide = false }
+        )
+    }
 }

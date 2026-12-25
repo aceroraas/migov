@@ -25,6 +25,29 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
+private fun jobsGuide(lang: String): List<String> = listOf(
+    t(
+        lang,
+        "Gobierno publica trabajos solo con el presupuesto del mes aprobado. Al publicar se compromete el pago base (abierto: pago × plazas) y ese monto sale del disponible y pasa a comprometido.",
+        "Governo publica trabalhos só com o orçamento do mês aprovado. Ao publicar, o pagamento base é comprometido (aberto: pagamento × vagas) e esse valor sai do disponível e vai para comprometido."
+    ),
+    t(
+        lang,
+        "El menor acepta (si está asignado o abierto con plazas), completa la entrega con una nota y Gobierno confirma o rechaza el porcentaje. Al confirmar se libera el compromiso y se calcula el neto.",
+        "O menor aceita (se atribuído ou aberto com vagas), conclui a entrega com uma nota e Governo confirma ou recusa o percentual. Ao confirmar, o compromisso é liberado e o líquido é calculado."
+    ),
+    t(
+        lang,
+        "Banco paga la nómina: descuenta impuesto y manutención (con ajustes) del bruto, acredita el neto al saldo libre del menor y saca el bruto de la caja real y del presupuesto. La inflación vigente ajusta los pagos nuevos.",
+        "Banco paga a folha: desconta imposto e manutenção (com ajustes) do bruto, credita o líquido no saldo livre do menor e retira o bruto do caixa real e do orçamento. A inflação vigente ajusta os pagamentos novos."
+    ),
+    t(
+        lang,
+        "Cada acción pide confirmación con su impacto (o tu política local de aprobación). Todo queda firmado en el Historial.",
+        "Cada ação pede confirmação com seu impacto (ou sua política local de aprovação). Tudo fica assinado no Histórico."
+    )
+)
+
 private fun instanceTone(status: String): Tone = when (status) {
     InstanceStatus.PAID, InstanceStatus.CONFIRMED -> Tone.SUCCESS
     InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED -> Tone.PRIMARY
@@ -51,6 +74,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
     var assigneeId by remember { mutableStateOf<String?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
 
     val subtitle = when (role) {
         Roles.GOVERNMENT -> t(lang, "Publica tareas y confirma las entregas.", "Publique tarefas e confirme as entregas.")
@@ -65,7 +89,16 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
-            ModuleHeader(Icons.Default.Build, t(lang, "Trabajos", "Trabalhos"), subtitle)
+            ModuleHeader(Icons.Default.Build, t(lang, "Trabajos", "Trabalhos"), subtitle, onHelp = { showGuide = true })
+        }
+        item {
+            FirstTimeGuide(
+                title = t(lang, "Cómo funcionan los trabajos", "Como funcionam os trabalhos"),
+                lines = jobsGuide(lang).take(3),
+                lang = lang,
+                seen = "jobs" in ui.data.seenGuides,
+                onSeen = { repo.markGuideSeen("jobs") }
+            )
         }
         if (localError != null) {
             item { ErrorLine(localError) }
@@ -118,9 +151,11 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                     open && plazas < 1 -> localError = t(lang, "Plazas inválidas.", "Vagas inválidas.")
                                     !open && (target == null || minors.none { it.deviceId == target }) -> localError = t(lang, "Elige un menor asignado.", "Escolha um menor atribuído.")
                                     else -> {
-                                        repo.sendEvent(
-                                            "job.publish",
-                                            jsonObj(
+                                        val commit = base * plazas.toLong()
+                                        val targetName = st.members.firstOrNull { it.deviceId == target }?.name ?: shortId(target ?: "")
+                                        repo.proposeChange(
+                                            type = "job.publish",
+                                            payload = jsonObj(
                                                 "id" to newEventId(),
                                                 "title" to title.trim(),
                                                 "description" to desc.trim(),
@@ -129,7 +164,27 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                                 "assigneeId" to if (open) null else target,
                                                 "plazas" to plazas,
                                                 "deadlineAt" to 0L
-                                            )
+                                            ),
+                                            title = t(lang, "Publicar trabajo «${title.trim()}»", "Publicar trabalho «${title.trim()}»"),
+                                            impacts = listOf(
+                                                t(
+                                                    lang,
+                                                    "Pago base ${fmtMoney(base, st.currency)} · " + (if (open) t(lang, "abierto, $plazas plaza(s)", "aberto, $plazas vaga(s)") else t(lang, "asignado a $targetName", "atribuído a $targetName")),
+                                                    "Pagamento base ${fmtMoney(base, st.currency)} · " + (if (open) t(lang, "aberto, $plazas vaga(s)", "aberto, $plazas vaga(s)") else t(lang, "atribuído a $targetName", "atribuído a $targetName"))
+                                                ),
+                                                t(
+                                                    lang,
+                                                    "Compromete ${fmtMoney(commit, st.currency)}: disponible ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}.",
+                                                    "Compromete ${fmtMoney(commit, st.currency)}: disponível ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}."
+                                                ),
+                                                t(
+                                                    lang,
+                                                    "Requiere el plan de $month aprobado por Gobierno; el trabajo no mueve dinero por sí solo.",
+                                                    "Requer o plano de $month aprovado por Governo; o trabalho não move dinheiro sozinho."
+                                                ),
+                                                t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
+                                            ),
+                                            confirmLabel = t(lang, "Publicar trabajo", "Publicar trabalho")
                                         )
                                         title = ""; desc = ""; baseText = ""; plazasText = "1"
                                         assigneeId = null; open = false; showPublish = false
@@ -308,7 +363,22 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                         confirmLabel = t(lang, "Marcar completado", "Marcar concluído")
                                     ) { vals ->
                                         prompt = null
-                                        repo.sendEvent("job.complete", jsonObj("jobId" to job.id, "instanceId" to inst.id, "note" to vals.getOrElse(0) { "" }))
+                                        val note = vals.getOrElse(0) { "" }.trim()
+                                        repo.proposeChange(
+                                            type = "job.complete",
+                                            payload = jsonObj("jobId" to job.id, "instanceId" to inst.id, "note" to note),
+                                            title = t(lang, "Completar entrega de «${job.title}»", "Concluir entrega de «${job.title}»"),
+                                            impacts = listOf(
+                                                t(
+                                                    lang,
+                                                    "Marcas tu entrega como completada" + if (note.isNotBlank()) " con la nota: $note" else " sin nota.",
+                                                    "Você marca sua entrega como concluída" + if (note.isNotBlank()) " com a nota: $note" else " sem nota."
+                                                ),
+                                                t(lang, "Gobierno la revisará y confirmará el porcentaje; todavía no se paga ni se mueve dinero.", "Governo vai revisar e confirmar o percentual; ainda não se paga nem se move dinheiro."),
+                                                t(lang, "Queda en el Historial.", "Fica no Histórico.")
+                                            ),
+                                            confirmLabel = t(lang, "Marcar completado", "Marcar concluído")
+                                        )
                                     }
                                 },
                                 modifier = Modifier.padding(top = 6.dp)
@@ -333,9 +403,31 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                             localError = errorText(lang, "invalid_percent")
                                         } else {
                                             localError = null
-                                            repo.sendEvent(
-                                                "job.confirm",
-                                                jsonObj("jobId" to job.id, "instanceId" to inst.id, "percent" to pct, "reason" to vals.getOrElse(1) { "" }.trim())
+                                            val reason = vals.getOrElse(1) { "" }.trim()
+                                            val minor = minorName(inst.minorId)
+                                            repo.proposeChange(
+                                                type = "job.confirm",
+                                                payload = jsonObj("jobId" to job.id, "instanceId" to inst.id, "percent" to pct, "reason" to reason),
+                                                title = t(lang, "Confirmar entrega de $minor", "Confirmar entrega de $minor"),
+                                                impacts = listOf(
+                                                    t(
+                                                        lang,
+                                                        "Entrega de «${job.title}» confirmada al $pct% del pago base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else "",
+                                                        "Entrega de «${job.title}» confirmada em $pct% do pagamento base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else ""
+                                                    ),
+                                                    t(
+                                                        lang,
+                                                        "Se libera el compromiso del trabajo y queda listo para que Banco pague la nómina. Confirmar no paga todavía.",
+                                                        "O compromisso do trabalho é liberado e fica pronto para o Banco pagar a folha. Confirmar ainda não paga."
+                                                    ),
+                                                    t(
+                                                        lang,
+                                                        "El pago calculará impuesto ${fmtPctBps(job.captureTaxBps)} y manutención ${fmtPctBps(job.captureMaintenanceBps)} (más ajuste) con la inflación vigente al pagar.",
+                                                        "O pagamento calculará imposto ${fmtPctBps(job.captureTaxBps)} e manutenção ${fmtPctBps(job.captureMaintenanceBps)} (mais ajuste) com a inflação vigente ao pagar."
+                                                    ),
+                                                    t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
+                                                ),
+                                                confirmLabel = t(lang, "Confirmar entrega", "Confirmar entrega")
                                             )
                                         }
                                     }
@@ -353,9 +445,21 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                         confirmLabel = t(lang, "Rechazar", "Recusar")
                                     ) { vals ->
                                         prompt = null
-                                        repo.sendEvent(
-                                            "job.reject",
-                                            jsonObj("jobId" to job.id, "instanceId" to inst.id, "reason" to vals.getOrElse(0) { "" }.trim())
+                                        val reason = vals.getOrElse(0) { "" }.trim()
+                                        repo.proposeChange(
+                                            type = "job.reject",
+                                            payload = jsonObj("jobId" to job.id, "instanceId" to inst.id, "reason" to reason),
+                                            title = t(lang, "Rechazar entrega de ${minorName(inst.minorId)}", "Recusar entrega de ${minorName(inst.minorId)}"),
+                                            impacts = listOf(
+                                                t(
+                                                    lang,
+                                                    "La entrega de «${job.title}» se marca como rechazada" + if (reason.isNotBlank()) " · motivo: $reason" else ".",
+                                                    "A entrega de «${job.title}» é marcada como recusada" + if (reason.isNotBlank()) " · motivo: $reason" else "."
+                                                ),
+                                                t(lang, "No se paga ni se mueve dinero; el menor puede volver a entregar si el trabajo sigue activo.", "Não se paga nem se move dinheiro; o menor pode entregar de novo se o trabalho continuar ativo."),
+                                                t(lang, "Queda en el Historial.", "Fica no Histórico.")
+                                            ),
+                                            confirmLabel = t(lang, "Rechazar entrega", "Recusar entrega")
                                         )
                                     }
                                 }
@@ -364,7 +468,29 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                         if (role == Roles.BANK && inst.status == InstanceStatus.CONFIRMED) {
                             PrimaryButton(
                                 text = t(lang, "Pagar nómina", "Pagar folha"),
-                                onClick = { repo.sendEvent("payroll.issue", jsonObj("jobId" to job.id, "instanceId" to inst.id)) },
+                                onClick = {
+                                    val minor = minorName(inst.minorId)
+                                    repo.proposeChange(
+                                        type = "payroll.issue",
+                                        payload = jsonObj("jobId" to job.id, "instanceId" to inst.id),
+                                        title = t(lang, "Pagar nómina a $minor", "Pagar folha a $minor"),
+                                        impacts = listOf(
+                                            t(
+                                                lang,
+                                                "Pagas la entrega confirmada de «${job.title}» (${inst.percent}% de ${fmtMoney(job.baseCents, st.currency)}), con la inflación vigente ${fmtPctBps(st.inflationBps)}.",
+                                                "Você paga a entrega confirmada de «${job.title}» (${inst.percent}% de ${fmtMoney(job.baseCents, st.currency)}), com a inflação vigente ${fmtPctBps(st.inflationBps)}."
+                                            ),
+                                            t(
+                                                lang,
+                                                "Se descuentan impuesto y manutención (con ajuste del menor) del bruto; el neto se acredita al saldo libre de $minor y el bruto sale del presupuesto disponible y de la caja real.",
+                                                "Descontam-se imposto e manutenção (com ajuste do menor) do bruto; o líquido é creditado no saldo livre de $minor e o bruto sai do orçamento disponível e do caixa real."
+                                            ),
+                                            t(lang, "Debe mantenerse la cobertura ≥ 100%; si no, se rechaza.", "A cobertura deve continuar ≥ 100%; se não, é recusado."),
+                                            t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
+                                        ),
+                                        confirmLabel = t(lang, "Pagar nómina", "Pagar folha")
+                                    )
+                                },
                                 modifier = Modifier.padding(top = 6.dp)
                             )
                         }
@@ -374,7 +500,19 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                 if (role == Roles.MINOR && canAccept) {
                     PrimaryButton(
                         text = t(lang, "Aceptar trabajo", "Aceitar trabalho"),
-                        onClick = { repo.sendEvent("job.accept", jsonObj("jobId" to job.id)) },
+                        onClick = {
+                            repo.proposeChange(
+                                type = "job.accept",
+                                payload = jsonObj("jobId" to job.id),
+                                title = t(lang, "Aceptar trabajo «${job.title}»", "Aceitar trabalho «${job.title}»"),
+                                impacts = listOf(
+                                    t(lang, "Te asignas una plaza del trabajo «${job.title}» con pago base ${fmtMoney(job.baseCents, st.currency)}.", "Você assume uma vaga do trabalho «${job.title}» com pagamento base ${fmtMoney(job.baseCents, st.currency)}."),
+                                    t(lang, "No mueve dinero ahora: podrás completar la entrega y cobrar cuando Gobierno la confirme y Banco pague.", "Não move dinheiro agora: você poderá concluir a entrega e receber quando Governo confirmar e Banco pagar."),
+                                    t(lang, "Queda en el Historial.", "Fica no Histórico.")
+                                ),
+                                confirmLabel = t(lang, "Aceptar trabajo", "Aceitar trabalho")
+                            )
+                        },
                         modifier = Modifier.padding(top = 10.dp)
                     )
                 }
@@ -389,7 +527,26 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                                 confirmLabel = t(lang, "Cancelar trabajo", "Cancelar trabalho")
                             ) { vals ->
                                 prompt = null
-                                repo.sendEvent("job.cancel", jsonObj("jobId" to job.id, "reason" to vals.getOrElse(0) { "" }.trim()))
+                                val reason = vals.getOrElse(0) { "" }.trim()
+                                repo.proposeChange(
+                                    type = "job.cancel",
+                                    payload = jsonObj("jobId" to job.id, "reason" to reason),
+                                    title = t(lang, "Cancelar trabajo «${job.title}»", "Cancelar trabalho «${job.title}»"),
+                                    impacts = listOf(
+                                        t(
+                                            lang,
+                                            "El trabajo se cancela" + if (reason.isNotBlank()) " · motivo: $reason" else "." ,
+                                            "O trabalho é cancelado" + if (reason.isNotBlank()) " · motivo: $reason" else "."
+                                        ),
+                                        t(
+                                            lang,
+                                            "Se libera el compromiso de ${fmtMoney(job.committedCents, st.currency)}: vuelve al presupuesto disponible y ya no se puede aceptar.",
+                                            "O compromisso de ${fmtMoney(job.committedCents, st.currency)} é liberado: volta ao orçamento disponível e não se pode mais aceitar."
+                                        ),
+                                        t(lang, "No afecta entregas ya pagadas. Queda en el Historial.", "Não afeta entregas já pagas. Fica no Histórico.")
+                                    ),
+                                    confirmLabel = t(lang, "Cancelar trabajo", "Cancelar trabalho")
+                                )
                             }
                         }
                     )
@@ -399,5 +556,13 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
     }
     prompt?.let { spec ->
         InputDialog(spec = spec, lang = lang, onDismiss = { prompt = null })
+    }
+    if (showGuide) {
+        GuideDialog(
+            title = t(lang, "Guía de trabajos", "Guia de trabalhos"),
+            lines = jobsGuide(lang),
+            lang = lang,
+            onDismiss = { showGuide = false }
+        )
     }
 }

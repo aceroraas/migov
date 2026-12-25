@@ -2,6 +2,8 @@ package dev.raas.migov
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,15 +11,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -94,6 +100,150 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 }
                 Spacer(Modifier.padding(top = 4.dp))
                 InfoRow(t(lang, "País", "País"), st?.name ?: "—")
+                InfoRow(
+                    t(lang, "Rol", "Papel"),
+                    roleName(lang, id?.role ?: "") + if (Roles.isReadOnly(id?.role ?: "")) " · " + t(lang, "solo lectura", "somente leitura") else ""
+                )
+                if (st != null) {
+                    val me = st.members.firstOrNull { it.deviceId == id?.deviceId }
+                    if (me != null) {
+                        Text(
+                            when (me.role) {
+                                Roles.GOVERNMENT -> t(
+                                    lang,
+                                    "Como Gobierno ves y operas todos los módulos. Puedes editar fichas y cambiar roles (nunca el de un menor; siempre queda 1 o 2 Gobiernos).",
+                                    "Como Governo você vê e opera todos os módulos. Pode editar fichas e mudar papéis (nunca o de um menor; sempre fica 1 ou 2 Governos)."
+                                )
+                                Roles.BANK -> t(
+                                    lang,
+                                    "Como Banco ves y operas caja, tasa, nómina, pagos, transferencias, cierre y miembros (puedes invitar Observadores/Menores). No cambias roles ni reglas.",
+                                    "Como Banco você vê e opera caixa, taxa, folha, pagamentos, transferências, fechamento e membros (pode convidar Observadores/Menores). Não muda papéis nem regras."
+                                )
+                                Roles.OBSERVER -> t(
+                                    lang,
+                                    "Como Observador solo lees y auditas: Inicio, Miembros, Historial y Ajustes, sin botones de acción.",
+                                    "Como Observador você só lê e audita: Início, Membros, Histórico e Ajustes, sem botões de ação."
+                                )
+                                else -> t(
+                                    lang,
+                                    "Como Menor ves tu saldo, trabajos, multas, pagos, transferencias y ajustes. Tu rol no cambia hasta la mayoría de edad.",
+                                    "Como Menor você vê seu saldo, trabalhos, multas, pagamentos, transferências e ajustes. Seu papel não muda até a maioridade."
+                                )
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                NoticeTip(
+                    t(
+                        lang,
+                        "Si pierdes el acceso a este miembro (o cambias de teléfono), pide a Gobierno o Banco un código de recuperación (24 h, un solo uso) y escanéalo en Acceder → Recuperar cuenta. Los datos se descargan solos; conservas rol, saldos e historial y el dispositivo anterior queda fuera.",
+                        "Se perder o acesso deste membro (ou trocar de aparelho), peça a Governo ou Banco um código de recuperação (24 h, uso único) e escaneie em Acessar → Recuperar conta. Os dados baixam sozinhos; você mantém papel, saldos e histórico e o aparelho anterior fica fora."
+                    )
+                )
+                if (st != null && id?.role == Roles.GOVERNMENT) {
+                    Spacer(Modifier.height(4.dp))
+                    NoticeTip(
+                        t(
+                            lang,
+                            "El código de recuperación de otros miembros se genera en Miembros → ficha del miembro → Dar código de recuperación. Para recuperar tu propia cuenta, pídelo al otro miembro de Gobierno (si existe).",
+                            "O código de recuperação de outros membros é gerado em Membros → ficha do membro → Dar código de recuperação. Para recuperar sua própria conta, peça ao outro membro do Governo (se existir)."
+                        )
+                    )
+                }
+            }
+        }
+        item {
+            SectionCard(title = t(lang, "Aprobación de cambios", "Aprovação de mudanças")) {
+                Text(
+                    t(
+                        lang,
+                        "Antes de cada cambio ves una hoja con su impacto (qué cambia, qué no y si queda firmado). Elige cómo confirmar en este dispositivo:",
+                        "Antes de cada mudança você vê uma folha com o impacto (o que muda, o que não muda e se fica assinado). Escolha como confirmar neste aparelho:"
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                listOf(
+                    Triple(
+                        "CONFIRM",
+                        t(lang, "Confirmar con impacto", "Confirmar com impacto"),
+                        t(lang, "Muestra el impacto y pides con un toque. Recomendado para uso normal.", "Mostra o impacto e confirma com um toque. Recomendado para uso normal.")
+                    ),
+                    Triple(
+                        "PIN",
+                        t(lang, "Impacto + PIN aprobatorio", "Impacto + PIN de aprovação"),
+                        t(lang, "Además de revisar el impacto, pide tu PIN local. Útil si compartes el teléfono o quieres doble control.", "Além de revisar o impacto, pede seu PIN local. Útil se você compartilha o aparelho ou quer duplo controle.")
+                    ),
+                    Triple(
+                        "AUTO",
+                        t(lang, "Permitir automáticamente", "Permitir automaticamente"),
+                        t(lang, "Aplica el cambio sin preguntar (modo 'permitir'). Cada acción igual queda firmada en el Historial.", "Aplica a mudança sem perguntar (modo 'permitir'). Cada ação continua assinada no Histórico.")
+                    )
+                ).forEach { (mode, title, desc) ->
+                    val active = ui.data.approvalMode == mode
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { repo.setApprovalMode(mode) }
+                    ) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    desc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (active) StatusPill(t(lang, "Activo", "Ativo"), Tone.PRIMARY)
+                        }
+                    }
+                }
+                Text(
+                    t(
+                        lang,
+                        "Es una política local de este dispositivo (no viaja a los demás). Con 2 Gobiernos, los cambios sensibles muestran un aviso de revisión del otro miembro; el MVP registra tu firma y la doble firma automática llegará después.",
+                        "É uma política local deste aparelho (não viaja aos demais). Com 2 Governos, mudanças sensíveis mostram um aviso de revisão do outro membro; o MVP registra sua assinatura e a dupla assinatura automática vem depois."
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+        item {
+            SectionCard(title = t(lang, "Guías", "Guias")) {
+                Text(
+                    t(
+                        lang,
+                        "Cada módulo tiene una guía de primera vez y un botón de ayuda (?) en la cabecera. Puedes volver a mostrar todas las guías de primera vez.",
+                        "Cada módulo tem um guia de primeira vez e um botão de ajuda (?) no cabeçalho. Você pode mostrar novamente todos os guias de primeira vez."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(onClick = { repo.resetGuides() }, modifier = Modifier.fillMaxWidth()) {
+                    Text(t(lang, "Ver guías de nuevo", "Ver guias novamente"))
+                }
             }
         }
         item {

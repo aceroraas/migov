@@ -210,6 +210,9 @@ object Reducer {
             when (event.type) {
                 "country.create", "state.sync" -> fail(state, "already_bootstrapped")
                 "member.added" -> addMember(state, event)
+                "member.role.set" -> setMemberRole(state, event)
+                "member.update" -> updateMember(state, event)
+                "member.recover" -> recoverMember(state, event)
                 "member.join.request" -> fail(state, "not_state_event")
                 "rules.set" -> setRules(state, event)
                 "maintenance.adjust" -> adjustMaintenance(state, event)
@@ -295,6 +298,154 @@ object Reducer {
         return ok(ns)
     }
 
+    /** GOV may reassign an active non-minor member between GOVERNMENT, BANK and OBSERVER. Minors never change role. */
+    private fun setMemberRole(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val memberId = e.payload.reqStr("memberId") ?: return fail(s, "missing_memberId")
+        val newRole = e.payload.reqStr("role") ?: return fail(s, "missing_role")
+        val target = member(s, memberId) ?: return fail(s, "member_not_found")
+        if (target.role == Roles.MINOR || newRole == Roles.MINOR) return fail(s, "cannot_change_minor_role")
+        if (target.settled) return fail(s, "member_not_found")
+        if (newRole !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER)) return fail(s, "invalid_role")
+        if (target.role == newRole) return fail(s, "same_role")
+        val govWithoutTarget = s.members.count { it.active && it.role == Roles.GOVERNMENT && it.deviceId != memberId }
+        val resultingGov = govWithoutTarget + if (newRole == Roles.GOVERNMENT) 1 else 0
+        if (resultingGov < 1) return fail(s, "last_government")
+        if (resultingGov > 2) return fail(s, "too_many_government")
+        val reason = e.payload.str("reason").trim()
+        val updated = target.copy(role = newRole)
+        val members = s.members.map { if (it.deviceId == memberId) updated else it }
+        var ns = s.copy(members = members)
+        ns = addLedger(
+            ns,
+            e,
+            "Rol de ${target.name}: ${target.role} → $newRole" + if (reason.isNotBlank()) " ($reason)" else "",
+            refId = memberId
+        )
+        return ok(ns)
+    }
+
+    /** GOV edits a member's visible profile. Minors keep unique fictional username + doc. */
+    private fun updateMember(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val memberId = e.payload.reqStr("memberId") ?: return fail(s, "missing_memberId")
+        val target = member(s, memberId) ?: return fail(s, "member_not_found")
+        if (target.settled) return fail(s, "member_not_found")
+        val name = e.payload.str("name").trim()
+        if (name.isBlank() || name.length > 80) return fail(s, "invalid_name")
+        var updated = target.copy(name = name)
+        if (e.payload.containsKey("avatar")) {
+            val avatar = e.payload.str("avatar").trim()
+            if (avatar.length > 20000) return fail(s, "invalid_member_fields")
+            updated = updated.copy(avatar = avatar)
+        }
+        if (target.role == Roles.MINOR) {
+            val username = (e.payload.str("username").trim().ifBlank { target.username }).removePrefix("@")
+            val doc = e.payload.str("doc").trim().ifBlank { target.doc }
+            if (username.isBlank() || doc.isBlank()) return fail(s, "minor_requires_doc_username")
+            if (username.length > 32 || doc.length > 32) return fail(s, "invalid_member_fields")
+            if (s.members.any { it.role == Roles.MINOR && it.deviceId != memberId && it.username.equals(username, ignoreCase = true) }) {
+                return fail(s, "duplicate_username")
+            }
+            if (s.members.any { it.role == Roles.MINOR && it.deviceId != memberId && it.doc.equals(doc, ignoreCase = true) }) {
+                return fail(s, "duplicate_doc")
+            }
+            val birth = e.payload.str("birthDate").trim().ifBlank { target.birthDate }
+            if (birth.isNotBlank()) {
+                val parsed = try {
+                    java.time.LocalDate.parse(birth)
+                } catch (ex: Exception) {
+                    return fail(s, "invalid_birthdate")
+                }
+                if (parsed.isAfter(java.time.Instant.ofEpochMilli(e.createdAt).atZone(ZoneId.of("UTC")).toLocalDate())) {
+                    return fail(s, "invalid_birthdate")
+                }
+            }
+            updated = updated.copy(username = username, doc = doc, birthDate = birth)
+        } else {
+            updated = updated.copy(username = "", doc = "")
+        }
+        var ns = s.copy(members = s.members.map { if (it.deviceId == memberId) updated else it })
+        ns = addLedger(ns, e, "Miembro actualizado: ${target.name} → ${updated.name}", refId = memberId)
+        return ok(ns)
+    }
+
+    /**
+     * Rotates the keys of an existing member after they lost their device. The member keeps role,
+     * balances, fines, jobs and history; every reference to the old deviceId is remapped to the
+     * new device, so the old device can no longer author valid state events.
+     */
+    private fun recoverMember(s: CountryState, e: EventInput): ReduceOutcome {
+        val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
+        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(s, "forbidden")
+        val oldId = e.payload.reqStr("oldDeviceId") ?: return fail(s, "missing_oldDeviceId")
+        val mEl = e.payload["member"] ?: return fail(s, "missing_member")
+        val incoming = try {
+            AppJson.decodeFromString<Member>(mEl.toString())
+        } catch (ex: Exception) {
+            return fail(s, "invalid_member")
+        }
+        val target = s.members.firstOrNull { it.deviceId == oldId } ?: return fail(s, "member_not_found")
+        if (!target.active || target.settled) return fail(s, "member_not_found")
+        if (author.role == Roles.BANK && target.role == Roles.GOVERNMENT) return fail(s, "forbidden")
+        if (incoming.deviceId.isBlank() || incoming.sigPubKey.isBlank() || incoming.encPubKey.isBlank()) {
+            return fail(s, "invalid_member_fields")
+        }
+        if (incoming.deviceId == oldId) return fail(s, "same_device")
+        if (s.members.any { it.deviceId == incoming.deviceId }) return fail(s, "duplicate_device")
+        if (s.members.any { it.sigPubKey == incoming.sigPubKey || it.encPubKey == incoming.encPubKey }) {
+            return fail(s, "duplicate_key")
+        }
+        // Recovery never changes authority: the replacement keeps the target's role and profile.
+        if (incoming.role != target.role) return fail(s, "invalid_role")
+        val replacement = target.copy(
+            deviceId = incoming.deviceId,
+            sigPubKey = incoming.sigPubKey,
+            encPubKey = incoming.encPubKey,
+            active = true
+        )
+        var ns = remapMemberId(s, oldId, replacement)
+        ns = addLedger(ns, e, "Acceso recuperado: ${target.name} (${target.role})", refId = incoming.deviceId)
+        return ok(ns)
+    }
+
+    private fun remapMemberId(s: CountryState, oldId: String, replacement: Member): CountryState {
+        val newId = replacement.deviceId
+        fun rid(id: String): String = if (id == oldId) newId else id
+        val members = s.members.map { if (it.deviceId == oldId) replacement else it }
+        val accounts = s.accounts.entries.associate { (k, a) ->
+            val nk = rid(k)
+            nk to if (k == oldId) a.copy(deviceId = newId) else a
+        }
+        val maint = s.maintenanceAdjustments.mapKeys { rid(it.key) }
+        val jobs = s.jobs.map { j ->
+            j.copy(
+                assigneeId = j.assigneeId?.let { rid(it) },
+                createdBy = rid(j.createdBy),
+                instances = j.instances.map { it.copy(minorId = rid(it.minorId)) }
+            )
+        }
+        val fines = s.fines.map { it.copy(minorId = rid(it.minorId), createdBy = rid(it.createdBy)) }
+        val pays = s.paymentRequests.map {
+            it.copy(minorId = rid(it.minorId), govBy = rid(it.govBy), bankBy = rid(it.bankBy), settledBy = rid(it.settledBy))
+        }
+        val trs = s.transfers.map { it.copy(fromId = rid(it.fromId), toId = rid(it.toId)) }
+        val trackers = s.monthTrackers.mapValues { (_, tr) ->
+            tr.copy(perMinor = tr.perMinor.mapKeys { rid(it.key) })
+        }
+        val summaries = s.monthlySummaries.map { sum ->
+            sum.copy(closedBy = rid(sum.closedBy), perMinor = sum.perMinor.map { it.copy(deviceId = rid(it.deviceId)) })
+        }
+        val ledger = s.ledger.map { it.copy(actorId = rid(it.actorId), refId = rid(it.refId)) }
+        val plans = s.budgetPlans.mapValues { (_, p) -> p.copy(approvedBy = rid(p.approvedBy)) }
+        return s.copy(
+            createdBy = rid(s.createdBy), members = members, accounts = accounts,
+            budgetPlans = plans, maintenanceAdjustments = maint, jobs = jobs, fines = fines,
+            paymentRequests = pays, transfers = trs, monthTrackers = trackers,
+            monthlySummaries = summaries, ledger = ledger
+        )
+    }
+
     // ---- government rules ------------------------------------------------
     private fun setRules(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
@@ -347,14 +498,40 @@ object Reducer {
         return ok(ns)
     }
 
+    /**
+     * Government approves (or updates) the current month's spending plan.
+     * It is an authorization + informational snapshot: it never moves money.
+     * The single available-budget fund is fed by Bank cash income (cash.move IN)
+     * and by taxes/maintenance/fines; whatever is unspent carries over automatically.
+     */
     private fun approveBudget(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
         val month = e.payload.reqStr("month") ?: return fail(s, "missing_month")
         val current = monthKey(e.createdAt, s.timezone)
         if (month != current) return fail(s, "month_mismatch")
         if (!Regex("\\d{4}-\\d{2}").matches(month)) return fail(s, "invalid_month")
-        var ns = s.copy(approvedMonth = month)
-        ns = addLedger(ns, e, "Presupuesto aprobado para $month (disponible ${s.budgetAvailableCents})")
+        val projected = e.payload.long("projectedIncomeCents") ?: 0L
+        if (projected < 0) return fail(s, "invalid_amount")
+        val note = e.payload.str("note").trim()
+        if (note.length > 280) return fail(s, "note_too_long")
+        val plan = BudgetPlan(
+            month = month,
+            approvedAt = e.createdAt,
+            approvedBy = e.authorDeviceId,
+            availableAtApprovalCents = s.budgetAvailableCents,
+            committedAtApprovalCents = s.budgetCommittedCents,
+            projectedIncomeCents = projected,
+            note = note
+        )
+        val renewing = s.approvedMonth == month || s.budgetPlans.containsKey(month)
+        var ns = s.copy(approvedMonth = month, budgetPlans = s.budgetPlans + (month to plan))
+        ns = addLedger(
+            ns,
+            e,
+            (if (renewing) "Plan de presupuesto actualizado para $month" else "Presupuesto aprobado para $month") +
+                " (disponible ${s.budgetAvailableCents}, comprometido ${s.budgetCommittedCents}, proyectado $projected)",
+            refId = month
+        )
         return ok(ns)
     }
 
@@ -883,13 +1060,18 @@ object Reducer {
         val reason = e.payload.reqStr("reason") ?: return fail(s, "missing_reason")
         val rate = effectiveRatePpm(s, e.createdAt)
         val country = realToCountryCents(amount, rate)
+        val month = monthKey(e.createdAt, s.timezone)
+        val tr = tracker(s, month)
         var ns: CountryState
         if (dir == "IN") {
+            // Single budget fund: income lands in available budget immediately (current month, or
+            // carryover if the month is not approved yet). There is no separate "next month" bucket.
             ns = s.copy(
                 cajaCents = s.cajaCents + amount,
                 budgetAvailableCents = s.budgetAvailableCents + country
             )
-            ns = addLedger(ns, e, "Ingreso de caja real: $reason", amount, "REAL:${s.currency}")
+            ns = withTracker(ns, month, tr.copy(cashInCents = tr.cashInCents + amount))
+            ns = addLedger(ns, e, "Ingreso de caja real → presupuesto disponible: $reason", amount, "REAL:${s.currency}")
         } else {
             if (s.cajaCents < amount) return fail(s, "insufficient_cash")
             if (s.budgetAvailableCents < country) return fail(s, "insufficient_budget")
@@ -898,7 +1080,8 @@ object Reducer {
                 budgetAvailableCents = s.budgetAvailableCents - country
             )
             if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
-            ns = addLedger(ns, e, "Retiro de caja real: $reason", amount, "REAL:${s.currency}")
+            ns = withTracker(ns, month, tr.copy(cashOutCents = tr.cashOutCents + amount))
+            ns = addLedger(ns, e, "Retiro de caja real y del presupuesto: $reason", amount, "REAL:${s.currency}")
         }
         return ok(ns)
     }
@@ -915,7 +1098,11 @@ object Reducer {
         }
         val current = monthKey(e.createdAt, s.timezone)
         if (month >= current) return fail(s, "month_not_past")
+        if (s.createdAt > 0 && month < monthKey(s.createdAt, s.timezone)) return fail(s, "month_before_country")
         if (s.lastClosedMonth.isNotEmpty() && month <= s.lastClosedMonth) return fail(s, "month_already_closed")
+        // Closing is strictly sequential: the oldest finished month must be closed first.
+        val expected = pendingCloseMonths(s, e.createdAt).firstOrNull()
+        if (expected != null && month != expected) return fail(s, "month_out_of_order")
         val tr = tracker(s, month)
         val ids = (s.members.filter { it.role == Roles.MINOR && (it.active || tr.perMinor.containsKey(it.deviceId)) }.map { it.deviceId } +
             tr.perMinor.keys).distinct().sorted()
@@ -947,13 +1134,47 @@ object Reducer {
                 finesCreated = stats.finesCreated, debtAtCloseCents = debtAtClose, retributionCents = ret
             )
         }
-        val summary = MonthSummary(month = month, closedAt = e.createdAt, closedBy = e.authorDeviceId, perMinor = summaries, retributionPaidCents = totalRet)
+        val summary = MonthSummary(
+            month = month, closedAt = e.createdAt, closedBy = e.authorDeviceId, perMinor = summaries,
+            retributionPaidCents = totalRet,
+            budgetAvailableCents = ns.budgetAvailableCents,
+            budgetCommittedCents = ns.budgetCommittedCents,
+            cajaCents = ns.cajaCents,
+            approvedMonth = ns.approvedMonth
+        )
         ns = ns.copy(
             monthlySummaries = ns.monthlySummaries.filter { it.month != month } + summary,
             lastClosedMonth = month
         )
-        ns = addLedger(ns, e, "Cierre mensual $month" + if (totalRet > 0) " (retribución $totalRet)" else "", totalRet, refId = month)
+        ns = addLedger(
+            ns, e,
+            "Cierre mensual $month (arrastre a presupuesto disponible ${ns.budgetAvailableCents}, comprometido ${ns.budgetCommittedCents}, caja ${ns.cajaCents})" +
+                if (totalRet > 0) " (retribución $totalRet)" else "",
+            totalRet, refId = month
+        )
         return ok(ns)
+    }
+
+    /**
+     * Months that are already finished and still not closed, oldest first.
+     * Bank devices use this to close deterministically and automatically when they come online;
+     * no extra vote is required because closing only applies rules that were already signed.
+     */
+    fun pendingCloseMonths(state: CountryState, nowMillis: Long): List<String> {
+        val current = monthKey(nowMillis, state.timezone)
+        val lastPossible = previousMonth(current)
+        val createdMonth = if (state.createdAt > 0) monthKey(state.createdAt, state.timezone) else lastPossible
+        var start = if (state.lastClosedMonth.isNotEmpty()) addMonths(state.lastClosedMonth, 1) else createdMonth
+        if (start < createdMonth) start = createdMonth
+        val out = mutableListOf<String>()
+        var m = start
+        var guard = 0
+        while (m <= lastPossible && guard < 240) {
+            out += m
+            m = addMonths(m, 1)
+            guard++
+        }
+        return out
     }
 
     // ---- adulthood settlement -------------------------------------------

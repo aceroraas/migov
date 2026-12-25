@@ -57,6 +57,10 @@ private fun ledgerTypeName(lang: String, type: String): String = when (type) {
     "retribution.set" -> t(lang, "Retribución actualizada", "Retribuição atualizada")
     "minor.settle" -> t(lang, "Cuenta liquidada", "Conta liquidada")
     "member.added" -> t(lang, "Miembro agregado", "Membro adicionado")
+    "member.role.set" -> t(lang, "Rol de miembro cambiado", "Papel de membro alterado")
+    "member.update" -> t(lang, "Ficha de miembro editada", "Ficha de membro editada")
+    "member.recover" -> t(lang, "Cuenta recuperada en otro dispositivo", "Conta recuperada em outro aparelho")
+    "member.recover.request" -> t(lang, "Solicitud de recuperación", "Solicitação de recuperação")
     "country.init" -> t(lang, "País creado", "País criado")
     else -> type
 }

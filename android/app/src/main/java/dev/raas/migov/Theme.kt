@@ -33,6 +33,18 @@ private val DarkSurface = Color(0xFF0E0F12)
 private val DarkVariant = Color(0xFF1C1C1E)
 private val DarkMuted = Color(0xFFB0B3B8)
 
+// Semantic success tokens (kept apart from primary blue so "done" never reads as "in progress").
+val SuccessLightContainer = Color(0xFFDDF4E4)
+val SuccessLightOn = Color(0xFF0B5A2B)
+val SuccessDarkContainer = Color(0xFF143D26)
+val SuccessDarkOn = Color(0xFFA9E8C0)
+
+// Semantic warning tokens (amber) so "needs attention" is not confused with blue actions.
+val WarningLightContainer = Color(0xFFFFF1CC)
+val WarningLightOn = Color(0xFF5C4300)
+val WarningDarkContainer = Color(0xFF4A3A08)
+val WarningDarkOn = Color(0xFFFFE08A)
+
 private val Light = lightColorScheme(
     primary = ActionBlue,
     onPrimary = Color.White,
@@ -46,10 +58,10 @@ private val Light = lightColorScheme(
     onTertiary = Color.White,
     tertiaryContainer = Color(0xFFDCE7F7),
     onTertiaryContainer = Color(0xFF0A2540),
-    error = InkBlack,
+    error = Color(0xFFB3261E),
     onError = Color.White,
-    errorContainer = Color(0xFFE4E6EB),
-    onErrorContainer = InkBlack,
+    errorContainer = Color(0xFFF9DEDC),
+    onErrorContainer = Color(0xFF410E0B),
     background = SurfaceGray,
     onBackground = InkBlack,
     surface = Color.White,
@@ -77,10 +89,10 @@ private val Dark = darkColorScheme(
     onTertiary = InkBlack,
     tertiaryContainer = Color(0xFF123A7A),
     onTertiaryContainer = SkyContainer,
-    error = Color.White,
-    onError = InkBlack,
-    errorContainer = Color(0xFF2A2B2D),
-    onErrorContainer = Color.White,
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690005),
+    errorContainer = Color(0xFF93000A),
+    onErrorContainer = Color(0xFFFFDAD6),
     background = Color.Black,
     onBackground = Color.White,
     surface = DarkSurface,
@@ -147,14 +159,14 @@ private val AppTypography = Typography(
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp
+        fontSize = 13.sp,
+        lineHeight = 18.sp
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 14.sp
+        fontSize = 12.sp,
+        lineHeight = 16.sp
     )
 )
 

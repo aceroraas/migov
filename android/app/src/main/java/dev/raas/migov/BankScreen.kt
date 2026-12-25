@@ -26,6 +26,39 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 
+private fun bankGuide(lang: String): List<String> = listOf(
+    t(
+        lang,
+        "Caja real: registra el dinero real que entra o sale. Un ingreso (IN) suma a la caja real y, convertido a la tasa vigente, suma de inmediato al presupuesto disponible del mes en curso. No hay una bolsa separada de 'próximo mes': lo que no se gasta arrastra solo al mes siguiente.",
+        "Caixa real: registre o dinheiro real que entra ou sai. Uma entrada (IN) soma ao caixa real e, convertida pela taxa vigente, soma na hora ao orçamento disponível do mês atual. Não há uma bolsa separada de 'próximo mês': o que não for gasto passa sozinho para o mês seguinte."
+    ),
+    t(
+        lang,
+        "Un retiro (OUT) resta de la caja real y también del presupuesto convertido; siempre la caja real debe cubrir el 100% de las obligaciones (presupuesto disponible + comprometido + saldos de menores).",
+        "Uma retirada (OUT) subtrai do caixa real e também do orçamento convertido; sempre o caixa real deve cobrir 100% das obrigações (orçamento disponível + comprometido + saldos dos menores)."
+    ),
+    t(
+        lang,
+        "Presupuesto: el Banco registra primero el dinero real (caja IN). Gobierno aprueba después el plan del mes, que solo habilita publicar trabajos y asumir compromisos nuevos; aprobar no mueve dinero. Lo recaudado por impuestos, manutención y multas también entra al presupuesto disponible.",
+        "Orçamento: o Banco registra primeiro o dinheiro real (caixa IN). Governo aprova depois o plano do mês, que só habilita publicar trabalhos e assumir novos compromissos; aprovar não move dinheiro. O arrecadado por impostos, manutenção e multas também entra no orçamento disponível."
+    ),
+    t(
+        lang,
+        "Cierre mensual: al empezar el día 1 (hora del país) el mes anterior queda terminado. Este dispositivo lo cierra automáticamente al estar en línea, sin voto extra y del más antiguo al más nuevo; también puedes cerrarlo a mano. Cerrar calcula resúmenes por menor, paga la retribución de buen ciudadano si está activa y guarda una foto de caja y presupuesto. El sobrante no se toca: sigue disponible para el mes siguiente.",
+        "Fechamento mensal: ao começar o dia 1 (hora do país) o mês anterior fica terminado. Este aparelho fecha automaticamente ao ficar online, sem voto extra e do mais antigo para o mais novo; você também pode fechar manualmente. Fechar calcula resumos por menor, paga a retribuição de bom cidadão se ativa e guarda uma foto de caixa e orçamento. A sobra não é tocada: segue disponível para o mês seguinte."
+    ),
+    t(
+        lang,
+        "Tasa de cambio: moneda local por 1 real. Un cambio anunciado rige 24 h después. Se usa para convertir cada caja IN/OUT y cada pago real.",
+        "Taxa de câmbio: moeda local por 1 real. Uma mudança anunciada vale 24 h depois. É usada para converter cada caixa IN/OUT e cada pagamento real."
+    ),
+    t(
+        lang,
+        "Nómina: paga trabajos confirmados en Trabajos. Pagos: valida y liquida en Pagos. Transferencias: ejecuta en Transferir. Mayoría de edad: liquida la cuenta de un menor; es definitiva.",
+        "Folha: pague trabalhos confirmados em Trabalhos. Pagamentos: valide e liquide em Pagamentos. Transferências: execute em Transferir. Maioridade: liquide a conta de um menor; é definitiva."
+    )
+)
+
 @Composable
 fun BankScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
@@ -34,6 +67,10 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
     val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
     val effectiveRate = Reducer.effectiveRatePpm(st, now)
     val coverage = Reducer.coveragePercent(st, effectiveRate)?.let { String.format(Locale.US, "%.2f%%", it) } ?: "—"
+    val plan = st.budgetPlans[currentMonth]
+    val budgetApproved = st.approvedMonth == currentMonth
+    val pendingMonths = Reducer.pendingCloseMonths(st, now)
+    val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
 
     var rateText by remember { mutableStateOf(fmtPpm(effectiveRate)) }
     var rateReason by remember { mutableStateOf("") }
@@ -42,10 +79,11 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
     var cashAmount by remember { mutableStateOf("") }
     var cashReason by remember { mutableStateOf("") }
     var showCashForm by remember { mutableStateOf(false) }
-    var closeMonthText by remember { mutableStateOf(Reducer.previousMonth(currentMonth)) }
+    var closeMonthText by remember { mutableStateOf(pendingMonths.firstOrNull() ?: Reducer.previousMonth(currentMonth)) }
     var showCloseForm by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
     var settleTarget by remember { mutableStateOf<String?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -56,7 +94,17 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
             ModuleHeader(
                 Icons.Default.AccountBalance,
                 t(lang, "Banco", "Banco"),
-                t(lang, "Tasa, caja, cierre mensual y mayoría de edad.", "Taxa, caixa, fechamento mensal e maioridade.")
+                t(lang, "Caja real, tasa, presupuesto y cierre mensual.", "Caixa real, taxa, orçamento e fechamento mensal."),
+                onHelp = { showGuide = true }
+            )
+        }
+        item {
+            FirstTimeGuide(
+                title = t(lang, "Caja real, presupuesto y cierre", "Caixa real, orçamento e fechamento"),
+                lines = bankGuide(lang).take(3),
+                lang = lang,
+                seen = "bank" in ui.data.seenGuides,
+                onSeen = { repo.markGuideSeen("bank") }
             )
         }
         if (localError != null) {
@@ -89,23 +137,49 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                     Spacer(Modifier.height(8.dp))
                     SecondaryButton(
                         text = t(lang, "Anunciar nueva tasa", "Anunciar nova taxa"),
-                        onClick = { showRateForm = true; localError = null }
+                        onClick = { showRateForm = true; rateText = fmtPpm(effectiveRate); rateReason = ""; localError = null }
                     )
                 } else {
                     Spacer(Modifier.height(8.dp))
                     Field(t(lang, "Nueva tasa (${st.currency} por 1 real)", "Nova taxa (${st.currency} por 1 real)"), rateText, { rateText = it; localError = null }, numeric = true)
                     Field(t(lang, "Motivo", "Motivo"), rateReason, { rateReason = it; localError = null })
+                    if (localError != null) ErrorLine(errorText(lang, localError!!))
                     Spacer(Modifier.height(4.dp))
                     PrimaryButton(
-                        text = t(lang, "Anunciar tasa (vigente en 24 h)", "Anunciar taxa (válida em 24 h)"),
+                        text = t(lang, "Revisar y anunciar tasa (vigente en 24 h)", "Revisar e anunciar taxa (válida em 24 h)"),
                         onClick = {
                             localError = null
                             val ppm = parseRatePpm(rateText)
                             when {
-                                ppm == null -> localError = t(lang, "Tasa inválida.", "Taxa inválida.")
-                                rateReason.isBlank() -> localError = t(lang, "Falta el motivo.", "Falta o motivo.")
+                                ppm == null -> localError = "invalid_rate"
+                                rateReason.isBlank() -> localError = "missing_reason"
+                                ppm == effectiveRate && st.pendingRate == null -> localError = "same_rate"
                                 else -> {
-                                    repo.sendEvent("rate.set", jsonObj("ratePpm" to ppm, "reason" to rateReason.trim()))
+                                    val effectiveAt = now + 24L * 60L * 60L * 1000L
+                                    repo.proposeChange(
+                                        type = "rate.set",
+                                        payload = jsonObj("ratePpm" to ppm, "reason" to rateReason.trim()),
+                                        title = t(lang, "Anunciar nueva tasa", "Anunciar nova taxa"),
+                                        impacts = listOf(
+                                            t(
+                                                lang,
+                                                "Tasa: ${fmtPpm(effectiveRate)} → ${fmtPpm(ppm)} ${st.currency} por 1 real.",
+                                                "Taxa: ${fmtPpm(effectiveRate)} → ${fmtPpm(ppm)} ${st.currency} por 1 real."
+                                            ),
+                                            t(
+                                                lang,
+                                                "No cambia nada ahora: la nueva tasa rige desde ${fmtTime(effectiveAt)} (24 h después) y hasta entonces se usa la actual.",
+                                                "Não muda nada agora: a nova taxa vale a partir de ${fmtTime(effectiveAt)} (24 h depois) e até então usa-se a atual."
+                                            ),
+                                            t(
+                                                lang,
+                                                "Se usará para convertir caja IN/OUT y pagos reales; cambia el presupuesto que recibe cada ingreso real y la cobertura (hoy $coverage). La cobertura con la nueva tasa debe seguir ≥ 100%; si no, se rechaza.",
+                                                "Será usada para converter caixa IN/OUT e pagamentos reais; muda o orçamento que cada entrada real recebe e a cobertura (hoje $coverage). A cobertura com a nova taxa deve continuar ≥ 100%; se não, é recusada."
+                                            ),
+                                            t(lang, "Motivo: ${rateReason.trim()}", "Motivo: ${rateReason.trim()}")
+                                        ),
+                                        confirmLabel = t(lang, "Anunciar tasa", "Anunciar taxa")
+                                    )
                                     rateReason = ""
                                     showRateForm = false
                                 }
@@ -122,21 +196,30 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
         }
 
         item {
-            SectionCard(title = t(lang, "Caja real", "Caixa real")) {
+            SectionCard(title = t(lang, "Caja real y presupuesto", "Caixa real e orçamento")) {
                 InfoRow(t(lang, "Caja real", "Caixa real"), fmtMoney(st.cajaCents, st.currency), emphasize = true)
                 InfoRow(t(lang, "Obligaciones totales", "Obrigações totais"), fmtMoney(Reducer.obligationsCents(st), st.currency))
                 InfoRow(t(lang, "Cobertura", "Cobertura"), coverage)
                 InfoRow(t(lang, "Presupuesto disponible", "Orçamento disponível"), fmtMoney(st.budgetAvailableCents, st.currency))
+                InfoRow(t(lang, "Presupuesto comprometido", "Orçamento comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
                 Text(
                     t(lang, "La caja real debe cubrir el 100% de las obligaciones.", "O caixa real deve cobrir 100% das obrigações."),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(6.dp))
+                NoticeTip(
+                    t(
+                        lang,
+                        "Destino de la caja: el ingreso real (IN) se convierte a la tasa vigente y entra de inmediato al presupuesto disponible del mes en curso ($currentMonth). No hay bolsa de 'próximo mes'; lo no gastado arrastra automáticamente. El retiro (OUT) descuenta caja real y presupuesto convertido, y debe mantener cobertura ≥ 100%.",
+                        "Destino do caixa: a entrada real (IN) é convertida pela taxa vigente e entra na hora no orçamento disponível do mês atual ($currentMonth). Não há bolsa de 'próximo mês'; o que não for gasto passa automaticamente. A retirada (OUT) desconta caixa real e orçamento convertido, e deve manter cobertura ≥ 100%."
+                    )
+                )
                 if (!showCashForm) {
                     Spacer(Modifier.height(8.dp))
                     SecondaryButton(
                         text = t(lang, "Registrar movimiento de caja", "Registrar movimento de caixa"),
-                        onClick = { showCashForm = true; localError = null }
+                        onClick = { showCashForm = true; cashDir = "IN"; cashAmount = ""; cashReason = ""; localError = null }
                     )
                 } else {
                     Spacer(Modifier.height(8.dp))
@@ -146,19 +229,81 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                         onSelect = { cashDir = it; localError = null }
                     )
                     Spacer(Modifier.height(4.dp))
-                    Field(t(lang, "Monto real (${st.currency})", "Valor real (${st.currency})"), cashAmount, { cashAmount = it; localError = null }, numeric = true)
+                    Text(
+                        if (cashDir == "IN") {
+                            t(lang, "Suma a la caja real y al presupuesto disponible del mes en curso (fondo único).", "Soma ao caixa real e ao orçamento disponível do mês atual (fundo único).")
+                        } else {
+                            t(lang, "Resta de la caja real y del presupuesto disponible; exige cobertura ≥ 100%.", "Subtrai do caixa real e do orçamento disponível; exige cobertura ≥ 100%.")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Field(t(lang, "Monto real", "Valor real"), cashAmount, { cashAmount = it; localError = null }, numeric = true)
                     Field(t(lang, "Motivo", "Motivo"), cashReason, { cashReason = it; localError = null })
+                    if (localError != null) ErrorLine(errorText(lang, localError!!))
                     Spacer(Modifier.height(4.dp))
                     PrimaryButton(
-                        text = t(lang, "Guardar movimiento", "Salvar movimento"),
+                        text = t(lang, "Revisar y guardar movimiento", "Revisar e salvar movimento"),
                         onClick = {
                             localError = null
                             val cents = parseAmountCents(cashAmount)
+                            val country = if (cents != null) Reducer.realToCountryCents(cents, effectiveRate) else 0L
                             when {
-                                cents == null || cents <= 0 -> localError = t(lang, "Monto inválido.", "Valor inválido.")
-                                cashReason.isBlank() -> localError = t(lang, "Falta el motivo.", "Falta o motivo.")
+                                cents == null || cents <= 0 -> localError = "invalid_amount"
+                                cashReason.isBlank() -> localError = "missing_reason"
                                 else -> {
-                                    repo.sendEvent("cash.move", jsonObj("direction" to cashDir, "amountCents" to cents, "reason" to cashReason.trim()))
+                                    val newCaja = if (cashDir == "IN") st.cajaCents + cents else st.cajaCents - cents
+                                    val newBudget = if (cashDir == "IN") st.budgetAvailableCents + country else st.budgetAvailableCents - country
+                                    val impacts = buildList {
+                                        add(
+                                            if (cashDir == "IN") {
+                                                t(
+                                                    lang,
+                                                    "Entran ${fmtMoney(cents, "real")} a la caja real → ${fmtMoney(st.cajaCents, st.currency)} (${fmtMoney(cents, "real")} reales).",
+                                                    "Entram ${fmtMoney(cents, "real")} no caixa real → ${fmtMoney(st.cajaCents, st.currency)} (${fmtMoney(cents, "real")} reais)."
+                                                )
+                                            } else {
+                                                t(
+                                                    lang,
+                                                    "Salen ${fmtMoney(cents, "real")} de la caja real → ${fmtMoney(st.cajaCents, st.currency)} (${fmtMoney(cents, "real")} reales).",
+                                                    "Saem ${fmtMoney(cents, "real")} do caixa real → ${fmtMoney(st.cajaCents, st.currency)} (${fmtMoney(cents, "real")} reais)."
+                                                )
+                                            }
+                                        )
+                                        add(
+                                            t(
+                                                lang,
+                                                "Convertido a la tasa vigente (${fmtPpm(effectiveRate)}): ${if (cashDir == "IN") "+" else "-"}${fmtMoney(country, st.currency)}. Presupuesto disponible: ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(newBudget, st.currency)}.",
+                                                "Convertido pela taxa vigente (${fmtPpm(effectiveRate)}): ${if (cashDir == "IN") "+" else "-"}${fmtMoney(country, st.currency)}. Orçamento disponível: ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(newBudget, st.currency)}."
+                                            )
+                                        )
+                                        if (cashDir == "IN") {
+                                            add(
+                                                t(
+                                                    lang,
+                                                    "Entra al presupuesto del mes en curso ($currentMonth) como fondo único; el sobrante arrastra automáticamente al mes siguiente. No crea un fondo aparte de 'próximo mes'.",
+                                                    "Entra no orçamento do mês atual ($currentMonth) como fundo único; a sobra passa automaticamente para o mês seguinte. Não cria um fundo separado de 'próximo mês'."
+                                                )
+                                            )
+                                        } else {
+                                            add(
+                                                t(
+                                                    lang,
+                                                    "La cobertura debe seguir en 100% o más; si baja, el movimiento se rechaza.",
+                                                    "A cobertura deve continuar em 100% ou mais; se cair, o movimento é recusado."
+                                                )
+                                            )
+                                        }
+                                        add(t(lang, "Motivo: ${cashReason.trim()}", "Motivo: ${cashReason.trim()}"))
+                                        add(t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico."))
+                                    }
+                                    repo.proposeChange(
+                                        type = "cash.move",
+                                        payload = jsonObj("direction" to cashDir, "amountCents" to cents, "reason" to cashReason.trim()),
+                                        title = if (cashDir == "IN") t(lang, "Registrar ingreso de caja real", "Registrar entrada de caixa real") else t(lang, "Registrar retiro de caja real", "Registrar retirada de caixa real"),
+                                        impacts = impacts,
+                                        confirmLabel = t(lang, "Guardar movimiento", "Salvar movimento")
+                                    )
                                     cashAmount = ""; cashReason = ""; showCashForm = false
                                 }
                             }
@@ -174,37 +319,132 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
         }
 
         item {
+            SectionCard(title = t(lang, "Presupuesto de $currentMonth", "Orçamento de $currentMonth")) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (budgetApproved) t(lang, "Plan aprobado", "Plano aprovado") else t(lang, "Plan sin aprobar", "Plano não aprovado"),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(
+                        if (budgetApproved) t(lang, "Trabajos habilitados", "Trabalhos habilitados") else t(lang, "Pendiente", "Pendente"),
+                        if (budgetApproved) Tone.SUCCESS else Tone.WARNING
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    t(
+                        lang,
+                        "¿Quién registra el presupuesto? El Banco registra el dinero real (caja IN arriba). Gobierno solo aprueba el plan del mes; aprobar no mueve dinero ni crea saldo. Sin plan aprobado no se publican trabajos nuevos, pero las obligaciones ya comprometidas se siguen pagando.",
+                        "Quem registra o orçamento? O Banco registra o dinheiro real (caixa IN acima). Governo só aprova o plano do mês; aprovar não move dinheiro nem cria saldo. Sem plano aprovado não se publicam trabalhos novos, mas as obrigações já comprometidas continuam sendo pagas."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (plan != null) {
+                    Spacer(Modifier.height(8.dp))
+                    InfoRow(t(lang, "Aprobó", "Aprovou"), nameOf(plan.approvedBy) + " · " + fmtTime(plan.approvedAt))
+                    InfoRow(t(lang, "Disponible al aprobar", "Disponível ao aprovar"), fmtMoney(plan.availableAtApprovalCents, st.currency))
+                    InfoRow(t(lang, "Comprometido al aprobar", "Comprometido ao aprovar"), fmtMoney(plan.committedAtApprovalCents, st.currency))
+                    InfoRow(t(lang, "Ingresos previstos", "Entradas previstas"), fmtMoney(plan.projectedIncomeCents, st.currency))
+                    if (plan.note.isNotBlank()) InfoRow(t(lang, "Nota del plan", "Nota do plano"), plan.note)
+                }
+            }
+        }
+
+        item {
             SectionCard(title = t(lang, "Cierre mensual", "Fechamento mensal")) {
                 InfoRow(t(lang, "Mes actual", "Mês atual"), currentMonth)
                 InfoRow(t(lang, "Último mes cerrado", "Último mês fechado"), st.lastClosedMonth.ifBlank { t(lang, "ninguno", "nenhum") })
                 InfoRow(
-                    t(lang, "Retribución buen ciudadano", "Retribuição bom cidadão"),
-                    if (st.goodCitizenEnabled) t(lang, "Activada", "Ativada") else t(lang, "Desactivada", "Desativada")
+                    t(lang, "Meses terminados por cerrar", "Meses terminados a fechar"),
+                    if (pendingMonths.isEmpty()) t(lang, "ninguno", "nenhum") else pendingMonths.joinToString(", ")
                 )
+                InfoRow(
+                    t(lang, "Retribución buen ciudadano", "Retribuição bom cidadão"),
+                    if (st.goodCitizenEnabled) t(lang, "Activada (hasta 10% del impuesto)", "Ativada (até 10% do imposto)") else t(lang, "Desactivada", "Desativada")
+                )
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    t(lang, "Cerrar un mes calcula los resúmenes y, si está activada, paga hasta 10% del impuesto a menores sin multas ni deuda.", "Fechar um mês calcula os resumos e, se ativada, paga até 10% do imposto a menores sem multas nem dívida."),
+                    t(
+                        lang,
+                        "Qué es el cierre: al empezar el día 1 en la hora del país, el mes anterior queda terminado y ya no admite cambios. El Banco lo cierra automáticamente al conectarse (sin voto extra, del más antiguo al más nuevo); también puedes cerrarlo a mano aquí. Cerrar calcula resúmenes por menor, paga la retribución si está activa y guarda una foto de caja, presupuesto y comprometido. No resetea ni mueve el fondo: lo no gastado sigue disponible y arrastra al mes siguiente.",
+                        "O que é o fechamento: ao começar o dia 1 na hora do país, o mês anterior fica terminado e não aceita mais mudanças. O Banco fecha automaticamente ao conectar (sem voto extra, do mais antigo para o mais novo); você também pode fechar manualmente aqui. Fechar calcula resumos por menor, paga a retribuição se ativa e guarda uma foto de caixa, orçamento e comprometido. Não reinicia nem move o fundo: o que não foi gasto segue disponível e passa para o mês seguinte."
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (pendingMonths.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    NoticeTip(
+                        t(
+                            lang,
+                            "Hay ${pendingMonths.size} mes(es) terminado(s) por cerrar. Se cierran solos cuando este dispositivo tiene conexión.",
+                            "Há ${pendingMonths.size} mês(es) terminado(s) a fechar. Fecham sozinhos quando este aparelho tem conexão."
+                        )
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    SecondaryButton(
+                        text = t(lang, "Cerrar meses pendientes ahora", "Fechar meses pendentes agora"),
+                        onClick = { repo.closePendingMonths() }
+                    )
+                }
                 if (!showCloseForm) {
                     Spacer(Modifier.height(8.dp))
                     SecondaryButton(
-                        text = t(lang, "Cerrar un mes", "Fechar um mês"),
-                        onClick = { showCloseForm = true; localError = null }
+                        text = t(lang, "Cerrar un mes manualmente", "Fechar um mês manualmente"),
+                        onClick = {
+                            closeMonthText = pendingMonths.firstOrNull() ?: Reducer.previousMonth(currentMonth)
+                            showCloseForm = true
+                            localError = null
+                        }
                     )
                 } else {
                     Spacer(Modifier.height(8.dp))
                     Field(t(lang, "Mes a cerrar (AAAA-MM)", "Mês a fechar (AAAA-MM)"), closeMonthText, { closeMonthText = it; localError = null })
+                    if (localError != null) ErrorLine(errorText(lang, localError!!))
                     Spacer(Modifier.height(4.dp))
                     PrimaryButton(
-                        text = t(lang, "Cerrar mes", "Fechar mês"),
+                        text = t(lang, "Revisar y cerrar mes", "Revisar e fechar mês"),
                         onClick = {
                             localError = null
                             val m = closeMonthText.trim()
-                            if (!Regex("\\d{4}-\\d{2}").matches(m)) localError = errorText(lang, "invalid_month")
-                            else {
-                                repo.sendEvent("month.close", jsonObj("month" to m))
-                                showCloseForm = false
+                            when {
+                                !Regex("\\d{4}-\\d{2}").matches(m) -> localError = "invalid_month"
+                                m >= currentMonth -> localError = "month_not_past"
+                                pendingMonths.isNotEmpty() && m != pendingMonths.first() -> localError = "month_out_of_order"
+                                else -> {
+                                    repo.proposeChange(
+                                        type = "month.close",
+                                        payload = jsonObj("month" to m),
+                                        title = t(lang, "Cerrar el mes $m", "Fechar o mês $m"),
+                                        impacts = listOf(
+                                            t(
+                                                lang,
+                                                "Se cierran los resúmenes de $m por menor; después ese mes ya no admite cambios.",
+                                                "Fecham-se os resumos de $m por menor; depois esse mês não aceita mais mudanças."
+                                            ),
+                                            t(
+                                                lang,
+                                                "Si la retribución de buen ciudadano está activa, se paga hasta 10% del impuesto a los menores sin multas ni deuda ese mes, solo con caja y presupuesto disponibles.",
+                                                "Se a retribuição de bom cidadão estiver ativa, paga-se até 10% do imposto aos menores sem multas nem dívida naquele mês, só com caixa e orçamento disponíveis."
+                                            ),
+                                            t(
+                                                lang,
+                                                "Se guarda una foto de caja (${fmtMoney(st.cajaCents, st.currency)}), presupuesto disponible (${fmtMoney(st.budgetAvailableCents, st.currency)}) y comprometido (${fmtMoney(st.budgetCommittedCents, st.currency)}).",
+                                                "Guarda-se uma foto de caixa (${fmtMoney(st.cajaCents, st.currency)}), orçamento disponível (${fmtMoney(st.budgetAvailableCents, st.currency)}) e comprometido (${fmtMoney(st.budgetCommittedCents, st.currency)})."
+                                            ),
+                                            t(
+                                                lang,
+                                                "No mueve el fondo ni resetea el presupuesto: el sobrante arrastra automáticamente al mes siguiente. No requiere voto de Gobierno.",
+                                                "Não move o fundo nem reinicia o orçamento: a sobra passa automaticamente para o mês seguinte. Não requer voto do Governo."
+                                            )
+                                        ),
+                                        confirmLabel = t(lang, "Cerrar mes", "Fechar mês")
+                                    )
+                                    showCloseForm = false
+                                }
                             }
                         }
                     )
@@ -262,12 +502,51 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
 
     settleTarget?.let { target ->
         val m = st.members.firstOrNull { it.deviceId == target }
+        val acc = st.accounts[target] ?: Account(target)
+        val debt = Reducer.totalDebtCents(st, target)
+        val toPay = minOf(acc.freeCents, debt)
+        val leftover = acc.freeCents - toPay
+        val realPayout = Reducer.countryToRealCentsFloor(leftover, effectiveRate)
         ConfirmDialog(
             title = t(lang, "¿Liquidar cuenta de ${m?.name ?: shortId(target)}?", "Liquidar conta de ${m?.name ?: shortId(target)}?"),
-            message = t(lang, "Esta acción es definitiva: cobra deudas, perdona el resto y paga el saldo en moneda real.", "Esta ação é definitiva: cobra dívidas, perdoa o resto e paga o saldo em moeda real."),
+            message = t(
+                lang,
+                "Es definitivo. Con su saldo libre (${fmtMoney(acc.freeCents, st.currency)}) se cobran hasta ${fmtMoney(toPay, st.currency)} de deuda; el resto de la deuda se perdona. Si sobra saldo (${fmtMoney(leftover, st.currency)}), se pagan ${fmtMoney(realPayout, "real")} en moneda real a la tasa vigente y la cuenta queda liquidada sin acceso como menor.",
+                "É definitivo. Com seu saldo livre (${fmtMoney(acc.freeCents, st.currency)}) cobram-se até ${fmtMoney(toPay, st.currency)} de dívida; o resto da dívida é perdoado. Se sobrar saldo (${fmtMoney(leftover, st.currency)}), pagam-se ${fmtMoney(realPayout, "real")} em moeda real pela taxa vigente e a conta fica liquidada sem acesso como menor."
+            ),
             lang = lang,
             onDismiss = { settleTarget = null },
-            onConfirm = { repo.sendEvent("minor.settle", jsonObj("minorId" to target)) }
+            onConfirm = {
+                settleTarget = null
+                repo.proposeChange(
+                    type = "minor.settle",
+                    payload = jsonObj("minorId" to target),
+                    title = t(lang, "Liquidar cuenta de ${m?.name ?: shortId(target)}", "Liquidar conta de ${m?.name ?: shortId(target)}"),
+                    impacts = listOf(
+                        t(
+                            lang,
+                            "Cobra ${fmtMoney(toPay, st.currency)} de deuda con su saldo libre y suma ese monto al presupuesto disponible (${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents + toPay, st.currency)}). Perdona el resto de la deuda: ${fmtMoney((debt - toPay).coerceAtLeast(0L), st.currency)}.",
+                            "Cobra ${fmtMoney(toPay, st.currency)} de dívida com o saldo livre e soma esse valor ao orçamento disponível (${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents + toPay, st.currency)}). Perdoa o resto da dívida: ${fmtMoney((debt - toPay).coerceAtLeast(0L), st.currency)}."
+                        ),
+                        t(
+                            lang,
+                            "Paga ${fmtMoney(realPayout, "real")} en moneda real (saldo sobrante ${fmtMoney(leftover, st.currency)} a la tasa ${fmtPpm(effectiveRate)}): caja real ${fmtMoney(st.cajaCents, st.currency)} → ${fmtMoney(st.cajaCents - realPayout, st.currency)}. Exige caja suficiente, cobertura ≥ 100% y sin pagos/transferencias pendientes.",
+                            "Paga ${fmtMoney(realPayout, "real")} em moeda real (saldo restante ${fmtMoney(leftover, st.currency)} pela taxa ${fmtPpm(effectiveRate)}): caixa real ${fmtMoney(st.cajaCents, st.currency)} → ${fmtMoney(st.cajaCents - realPayout, st.currency)}. Exige caixa suficiente, cobertura ≥ 100% e sem pagamentos/transferências pendentes."
+                        ),
+                        t(lang, "La cuenta queda marcada como liquidada al cumplir 18 y es irreversible.", "A conta fica marcada como liquidada ao completar 18 e é irreversível.")
+                    ),
+                    confirmLabel = t(lang, "Liquidar cuenta", "Liquidar conta")
+                )
+            }
+        )
+    }
+
+    if (showGuide) {
+        GuideDialog(
+            title = t(lang, "Guía del Banco", "Guia do Banco"),
+            lines = bankGuide(lang),
+            lang = lang,
+            onDismiss = { showGuide = false }
         )
     }
 }

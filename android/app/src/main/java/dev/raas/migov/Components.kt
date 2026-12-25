@@ -5,6 +5,7 @@ import android.util.Base64 as AndroidBase64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -19,11 +20,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -31,6 +37,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -39,8 +46,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,6 +66,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 
 data class PromptSpec(
     val title: String,
@@ -245,7 +257,14 @@ fun ChipPicker(
 }
 
 @Composable
-fun EmptyState(lang: String, es: String, pt: String, modifier: Modifier = Modifier) {
+fun EmptyState(
+    lang: String,
+    es: String,
+    pt: String,
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
     Column(
         modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -268,6 +287,12 @@ fun EmptyState(lang: String, es: String, pt: String, modifier: Modifier = Modifi
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
+        if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = onAction, shape = RoundedCornerShape(14.dp)) {
+                Text(actionLabel)
+            }
+        }
     }
 }
 
@@ -299,8 +324,8 @@ fun OfflineBanner(lang: String) {
 @Composable
 fun FlashBanner(code: String, ok: Boolean, lang: String, onDismiss: () -> Unit) {
     Surface(
-        color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-        contentColor = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+        color = if (ok) toneContainer(Tone.SUCCESS) else MaterialTheme.colorScheme.errorContainer,
+        contentColor = if (ok) toneContent(Tone.SUCCESS) else MaterialTheme.colorScheme.onErrorContainer,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -501,7 +526,13 @@ fun LanguageSwitch(lang: String, repo: Repository) {
 enum class Tone { NEUTRAL, PRIMARY, SUCCESS, WARNING, DANGER }
 
 @Composable
-fun ModuleHeader(icon: ImageVector, title: String, subtitle: String, modifier: Modifier = Modifier) {
+fun ModuleHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    onHelp: (() -> Unit)? = null
+) {
     Row(
         modifier.fillMaxWidth().padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -521,24 +552,40 @@ fun ModuleHeader(icon: ImageVector, title: String, subtitle: String, modifier: M
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+        if (onHelp != null) {
+            IconButton(onClick = onHelp) {
+                Icon(
+                    Icons.Default.HelpOutline,
+                    contentDescription = if (title.isNotBlank()) "Guía: $title" else "Guía",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
     }
 }
 
 @Composable
+fun toneContainer(tone: Tone): Color = when (tone) {
+    Tone.NEUTRAL -> MaterialTheme.colorScheme.surfaceVariant
+    Tone.PRIMARY -> MaterialTheme.colorScheme.primaryContainer
+    Tone.SUCCESS -> if (isSystemInDarkTheme()) SuccessDarkContainer else SuccessLightContainer
+    Tone.WARNING -> if (isSystemInDarkTheme()) WarningDarkContainer else WarningLightContainer
+    Tone.DANGER -> MaterialTheme.colorScheme.errorContainer
+}
+
+@Composable
+fun toneContent(tone: Tone): Color = when (tone) {
+    Tone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
+    Tone.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
+    Tone.SUCCESS -> if (isSystemInDarkTheme()) SuccessDarkOn else SuccessLightOn
+    Tone.WARNING -> if (isSystemInDarkTheme()) WarningDarkOn else WarningLightOn
+    Tone.DANGER -> MaterialTheme.colorScheme.onErrorContainer
+}
+
+@Composable
 fun StatusPill(text: String, tone: Tone = Tone.NEUTRAL, modifier: Modifier = Modifier) {
-    val bg = when (tone) {
-        Tone.NEUTRAL -> MaterialTheme.colorScheme.surfaceVariant
-        Tone.PRIMARY -> MaterialTheme.colorScheme.primaryContainer
-        Tone.SUCCESS -> MaterialTheme.colorScheme.primaryContainer
-        Tone.WARNING -> MaterialTheme.colorScheme.tertiaryContainer
-        Tone.DANGER -> MaterialTheme.colorScheme.errorContainer
-    }
-    val fg = when (tone) {
-        Tone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
-        Tone.PRIMARY, Tone.SUCCESS -> MaterialTheme.colorScheme.onPrimaryContainer
-        Tone.WARNING -> MaterialTheme.colorScheme.onTertiaryContainer
-        Tone.DANGER -> MaterialTheme.colorScheme.onErrorContainer
-    }
+    val bg = toneContainer(tone)
+    val fg = toneContent(tone)
     Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(50), modifier = modifier) {
         Text(
             text,
@@ -615,6 +662,261 @@ fun BalanceHero(
                     note,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+/** Centered scrollable dialog used for impact confirmations, guides and member settings. */
+@Composable
+fun AppDialog(
+    title: String,
+    lang: String,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = t(lang, "Cerrar", "Fechar"))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+fun BulletList(lines: List<String>, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        lines.filter { it.isNotBlank() }.forEach { line ->
+            Row(verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier
+                        .padding(top = 6.dp)
+                        .size(6.dp)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    line,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun GuideDialog(title: String, lines: List<String>, lang: String, onDismiss: () -> Unit) {
+    AppDialog(title = title, lang = lang, onDismiss = onDismiss) {
+        Text(
+            t(lang, "Guía rápida", "Guia rápido"),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(Modifier.height(8.dp))
+        BulletList(lines)
+        Spacer(Modifier.height(14.dp))
+        PrimaryButton(t(lang, "Entendido", "Entendi"), onClick = onDismiss)
+    }
+}
+
+/** Inline first-visit guide card. Hidden once dismissed; re-openable from the header "?" or Settings. */
+@Composable
+fun FirstTimeGuide(
+    title: String,
+    lines: List<String>,
+    lang: String,
+    seen: Boolean,
+    onSeen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (seen) return
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(34.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.Lightbulb,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        t(lang, "Primera vez aquí", "Primeira vez aqui"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            BulletList(lines)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                OutlinedButton(onClick = onSeen, shape = RoundedCornerShape(12.dp)) {
+                    Text(t(lang, "Entendido", "Entendi"))
+                }
+            }
+        }
+    }
+}
+
+/** Global confirmation with impact explanation and optional approval PIN. */
+@Composable
+fun ApprovalHost(
+    pending: PendingChange,
+    lang: String,
+    pinRequired: Boolean,
+    wrongPin: Boolean,
+    onConfirm: (String?) -> Unit,
+    onCancel: () -> Unit
+) {
+    var pin by remember(pending) { mutableStateOf("") }
+    AppDialog(title = pending.title, lang = lang, onDismiss = onCancel) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = toneContainer(Tone.WARNING),
+            contentColor = toneContent(Tone.WARNING),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                t(
+                    lang,
+                    "Revisa qué cambiará antes de aprobar. Nada se mueve hasta que confirmes.",
+                    "Veja o que mudará antes de aprovar. Nada se move até você confirmar."
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            t(lang, "Impacto del cambio", "Impacto da mudança"),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        BulletList(pending.impacts)
+        Spacer(Modifier.height(12.dp))
+        if (pinRequired) {
+            NoticeTip(
+                t(
+                    lang,
+                    "Tu política local pide el PIN aprobatorio para cada cambio.",
+                    "Sua política local pede o PIN de aprovação para cada mudança."
+                )
+            )
+            Spacer(Modifier.height(8.dp))
+            PinField(t(lang, "PIN de aprobación", "PIN de aprovação"), pin, { pin = it })
+            if (wrongPin) ErrorLine(errorText(lang, "wrong_pin"))
+        } else {
+            NoticeTip(
+                t(
+                    lang,
+                    "Se guarda en tu dispositivo y se envía a la familia. Queda firmado en el Historial.",
+                    "Fica salvo no seu aparelho e é enviado à família. Fica assinado no Histórico."
+                )
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        PrimaryButton(
+            text = when {
+                pinRequired -> t(lang, "Aprobar con PIN", "Aprovar com PIN")
+                pending.confirmLabel.isNotBlank() -> pending.confirmLabel
+                else -> t(lang, "Confirmar cambio", "Confirmar mudança")
+            },
+            enabled = !pinRequired || pin.length == 4,
+            onClick = { onConfirm(if (pinRequired) pin else null) }
+        )
+        Spacer(Modifier.height(4.dp))
+        SecondaryButton(t(lang, "Cancelar", "Cancelar"), onClick = onCancel)
+    }
+}
+
+/** Tappable action row used in member details and settings menus. */
+@Composable
+fun ActionRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    tone: Tone = Tone.PRIMARY
+) {
+    val bg = if (enabled) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+    val fg = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(38.dp).background(toneContainer(tone), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = toneContent(tone), modifier = Modifier.size(21.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = fg)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (enabled) {
+                Icon(
+                    Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }

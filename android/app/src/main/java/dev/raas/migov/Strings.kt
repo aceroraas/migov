@@ -27,6 +27,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "duplicate_payment_field" -> t(lang, "Hay dos campos con la misma clave.", "Há dois campos com a mesma chave.")
     "too_many_photo_fields" -> t(lang, "Cada método puede tener como máximo un campo de foto.", "Cada método pode ter no máximo um campo de foto.")
     "method_not_found" -> t(lang, "Método de pago no encontrado.", "Método de pagamento não encontrado.")
+    "methods_already_present" -> t(lang, "Los métodos integrados ya están configurados.", "Os métodos integrados já estão configurados.")
     "camera_permission" -> t(lang, "Permiso de cámara denegado; puedes adjuntar la foto desde la galería.", "Permissão de câmera negada; você pode anexar a foto da galeria.")
     "camera_error" -> t(lang, "No se pudo abrir la cámara en este dispositivo.", "Não foi possível abrir a câmera neste aparelho.")
     "cannot_delete_self" -> t(lang, "No puedes borrar tu propia cuenta de miembro.", "Você não pode apagar sua própria conta de membro.")

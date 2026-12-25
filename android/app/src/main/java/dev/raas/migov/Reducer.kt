@@ -284,6 +284,7 @@ object Reducer {
                 "payment.settle" -> settlePayment(state, event)
                 "payment.method.save" -> savePaymentMethod(state, event)
                 "payment.method.delete" -> deletePaymentMethod(state, event)
+                "payment.method.seed" -> seedPaymentMethods(state, event)
                 "transfer.request" -> requestTransfer(state, event)
                 "transfer.execute" -> executeTransfer(state, event)
                 "transfer.reject" -> rejectTransfer(state, event)
@@ -1114,6 +1115,47 @@ object Reducer {
         return ok(ns)
     }
 
+    /** Executes the real payout immediately: debits real cash, consumes the reservation and marks PAID. */
+    private fun payPaymentNow(s: CountryState, req: PaymentRequest, e: EventInput, reference: String): ReduceOutcome {
+        if (hasBlockingFine(s, req.minorId)) return fail(s, "blocking_fine")
+        val rate = effectiveRatePpm(s, e.createdAt)
+        if (rate <= 0) return fail(s, "invalid_rate")
+        val real = mulDivHalfUp(req.amountCents, PPM, rate)
+        if (real > s.cajaCents) return fail(s, "insufficient_cash")
+        val acc = account(s, req.minorId)
+        val ref = reference.trim().ifBlank { "auto-${req.id.take(8)}" }
+        val isGovAuthor = isGov(s, e)
+        val isBankAuthor = isBank(s, e)
+        val nr = stripPaymentPhotos(req.copy(
+            status = PaymentStatus.PAID,
+            settledBy = e.authorDeviceId,
+            reference = ref,
+            rateUsedPpm = rate,
+            realAmountCents = real,
+            govBy = if (isGovAuthor) e.authorDeviceId else req.govBy,
+            bankBy = if (isBankAuthor) e.authorDeviceId else req.bankBy
+        ))
+        var ns = s.copy(
+            paymentRequests = s.paymentRequests.map { if (it.id == req.id) nr else it },
+            cajaCents = s.cajaCents - real
+        )
+        ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents)))
+        if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
+        ns = addLedger(ns, e, "Pago externo registrado: ${req.concept} (${money(req.amountCents, s.currency)} = ${money(real, "real")}, tasa $rate)", real, "REAL:${s.currency}", refId = req.id)
+        return ok(ns)
+    }
+
+    private fun rejectPayment(s: CountryState, e: EventInput, req: PaymentRequest, byGov: Boolean, reason: String): ReduceOutcome {
+        val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.REJECTED, govBy = if (byGov) e.authorDeviceId else req.govBy, govReason = if (byGov) reason else req.govReason, bankBy = if (byGov) req.bankBy else e.authorDeviceId, bankReason = if (byGov) req.bankReason else reason))
+        val acc = account(s, req.minorId)
+        var ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == req.id) nr else it })
+        ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
+        val who = if (byGov) "Gobierno" else "Banco"
+        ns = addLedger(ns, e, "Solicitud rechazada por $who: ${req.concept} (${money(req.amountCents, s.currency)}) $reason", req.amountCents, refId = req.id)
+        return ok(ns)
+    }
+
+    /** Government approval pays immediately (one step, with PIN); rejection releases the reservation. */
     private fun govPayment(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
         val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
@@ -1121,40 +1163,27 @@ object Reducer {
         if (req.status != PaymentStatus.REQUESTED) return fail(s, "invalid_status")
         val approve = e.payload.bool("approve") ?: return fail(s, "missing_approve")
         val reason = e.payload.str("reason")
-        var ns: CountryState
-        if (approve) {
-            val nr = req.copy(status = PaymentStatus.GOV_APPROVED, govBy = e.authorDeviceId, govReason = reason)
-            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
-            ns = addLedger(ns, e, "Solicitud aprobada por Gobierno: ${req.concept}", req.amountCents, refId = id)
-        } else {
-            val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.REJECTED, govBy = e.authorDeviceId, govReason = reason))
-            val acc = account(s, req.minorId)
-            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
-            ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
-            ns = addLedger(ns, e, "Solicitud rechazada por Gobierno: ${req.concept} (${money(req.amountCents, s.currency)}) $reason", req.amountCents, refId = id)
-        }
-        return ok(ns)
+        return if (approve) payPaymentNow(s, req, e, e.payload.str("reference")) else rejectPayment(s, e, req, byGov = true, reason = reason)
     }
 
+    /** Bank can approve and pay a requested/legacy approved payment immediately, or reject it. */
     private fun bankPayment(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isBank(s, e)) return fail(s, "forbidden")
         val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
         val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
-        if (req.status != PaymentStatus.GOV_APPROVED) return fail(s, "invalid_status")
+        if (req.status !in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY)) return fail(s, "invalid_status")
         val approve = e.payload.bool("approve") ?: return fail(s, "missing_approve")
         val reason = e.payload.str("reason")
-        var ns: CountryState
-        if (approve) {
-            val nr = req.copy(status = PaymentStatus.READY, bankBy = e.authorDeviceId, bankReason = reason)
-            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
-            ns = addLedger(ns, e, "Solicitud validada por Banco: ${req.concept}", req.amountCents, refId = id)
-        } else {
-            val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.REJECTED, bankBy = e.authorDeviceId, bankReason = reason))
-            val acc = account(s, req.minorId)
-            ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
-            ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
-            ns = addLedger(ns, e, "Solicitud bloqueada por Banco: ${req.concept} (${money(req.amountCents, s.currency)}) $reason", req.amountCents, refId = id)
-        }
+        return if (approve) payPaymentNow(s, req, e, e.payload.str("reference")) else rejectPayment(s, e, req, byGov = false, reason = reason)
+    }
+
+    private fun seedPaymentMethods(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val existingNames = s.paymentMethods.map { it.name.lowercase() }.toSet()
+        val missing = defaultPaymentMethods().filter { it.name.lowercase() !in existingNames }
+        if (missing.isEmpty()) return fail(s, "methods_already_present")
+        var ns = s.copy(paymentMethods = s.paymentMethods + missing)
+        ns = addLedger(ns, e, "Métodos de pago integrados agregados: " + missing.joinToString(", ") { it.name })
         return ok(ns)
     }
 

@@ -482,9 +482,9 @@ class ReducerTest {
 
     // ---------- payments, rate, cash ----------
 
-    @Test fun paymentRequestLifecycleAndSettlement() {
-        var st = base(free1 = 20_000)
-        st = apply(st, ev("pr", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "Libro", "details" to "", "fields" to jsonObj("pix_code" to "123"), "fields" to jsonObj("pix_code" to "123"))))
+    @Test fun paymentRequestLifecycleAndImmediatePayout() {
+        var st = base(free1 = 20_000, caja = 2_000_000)
+        st = apply(st, ev("pr", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "Libro", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
         assertEquals(15_000L, st.accounts[m1]!!.freeCents)
         assertEquals(5000L, st.accounts[m1]!!.reservedCents)
         assertEquals(PaymentStatus.REQUESTED, st.paymentRequests.first().status)
@@ -498,18 +498,13 @@ class ReducerTest {
         // Government reject releases reservation.
         st = canceled
         st = apply(st, ev("pr2", "payment.request", m1, jsonObj("id" to "p2", "amountCents" to 4000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
-        fail(st, ev("bank-early", "payment.bank", bankId, jsonObj("id" to "p2", "approve" to true, "reason" to "")), "invalid_status")
         st = apply(st, ev("gov-rej", "payment.gov", govId, jsonObj("id" to "p2", "approve" to false, "reason" to "no")))
         assertEquals(PaymentStatus.REJECTED, st.paymentRequests.first { it.id == "p2" }.status)
         assertEquals(20_000L, st.accounts[m1]!!.freeCents)
-        // Full happy path: request -> gov approve -> bank approve -> settle PAID.
+        // Happy path: request -> Government approves and PAYS immediately (one step).
         st = apply(st, ev("pr3", "payment.request", m1, jsonObj("id" to "p3", "amountCents" to 5000L, "method" to "Pix", "concept" to "Curso", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
-        st = apply(st, ev("gov-ok", "payment.gov", govId, jsonObj("id" to "p3", "approve" to true, "reason" to "ok")))
-        assertEquals(PaymentStatus.GOV_APPROVED, st.paymentRequests.first { it.id == "p3" }.status)
-        st = apply(st, ev("bank-ok", "payment.bank", bankId, jsonObj("id" to "p3", "approve" to true, "reason" to "ok")))
-        assertEquals(PaymentStatus.READY, st.paymentRequests.first { it.id == "p3" }.status)
         val cajaBefore = st.cajaCents
-        st = apply(st, ev("settle", "payment.settle", bankId, jsonObj("id" to "p3", "outcome" to "PAID", "reference" to "REF-1")))
+        st = apply(st, ev("gov-ok", "payment.gov", govId, jsonObj("id" to "p3", "approve" to true, "reason" to "ok")))
         val paid = st.paymentRequests.first { it.id == "p3" }
         assertEquals(PaymentStatus.PAID, paid.status)
         assertEquals(1_000_000L, paid.rateUsedPpm)
@@ -517,24 +512,40 @@ class ReducerTest {
         assertEquals(0L, st.accounts[m1]!!.reservedCents)
         assertEquals(15_000L, st.accounts[m1]!!.freeCents)
         assertEquals(cajaBefore - 5000L, st.cajaCents)
-        // A new request cannot reserve more than the remaining free balance (15000 after p3).
-        fail(st, ev("pr4", "payment.request", m1, jsonObj("id" to "p4", "amountCents" to 15_001L, "method" to "Pix", "concept" to "x", "details" to "")), "insufficient_free")
+        assertEquals(govId, paid.govBy)
+        assertEquals(govId, paid.settledBy)
+        // Cannot approve or cancel an already paid request.
+        fail(st, ev("bank-after", "payment.bank", bankId, jsonObj("id" to "p3", "approve" to true, "reason" to "")), "invalid_status")
+        fail(st, ev("cancel-after", "payment.cancel", m1, jsonObj("id" to "p3")), "invalid_status")
+        // Bank can also approve and pay directly on a fresh request.
+        st = apply(st, ev("pr-bank", "payment.request", m1, jsonObj("id" to "p-bank", "amountCents" to 1000L, "method" to "Pix", "concept" to "Cine", "details" to "", "fields" to jsonObj("pix_code" to "999"))))
+        val cajaBeforeBank = st.cajaCents
+        st = apply(st, ev("bank-pay", "payment.bank", bankId, jsonObj("id" to "p-bank", "approve" to true, "reason" to "")))
+        val bankPaid = st.paymentRequests.first { it.id == "p-bank" }
+        assertEquals(PaymentStatus.PAID, bankPaid.status)
+        assertEquals(1000L, bankPaid.realAmountCents)
+        assertEquals(cajaBeforeBank - 1000L, st.cajaCents)
+        assertEquals(14_000L, st.accounts[m1]!!.freeCents)
+        // A new request cannot reserve more than the remaining free balance (14000).
+        fail(st, ev("pr4", "payment.request", m1, jsonObj("id" to "p4", "amountCents" to 14_001L, "method" to "Pix", "concept" to "x", "details" to "")), "insufficient_free")
     }
 
-    @Test fun paymentFailedSettlementReleasesReservationAndBlockingFineBlocksSettle() {
-        var st = base(free1 = 20_000)
+    @Test fun paymentRejectionReleasesReservationAndBlockingFineBlocksApproval() {
+        var st = base(free1 = 20_000, caja = 2_000_000)
         st = apply(st, ev("r", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
-        st = apply(st, ev("g", "payment.gov", govId, jsonObj("id" to "p1", "approve" to true, "reason" to "")))
-        st = apply(st, ev("b", "payment.bank", bankId, jsonObj("id" to "p1", "approve" to true, "reason" to "")))
-        // A new blocking fine prevents settlement.
         st = apply(st, ev("fc", "fine.create", govId, jsonObj("id" to "f9", "minorId" to m1, "title" to "x", "amountCents" to 100L, "reason" to "x")))
-        fail(st, ev("s-block", "payment.settle", bankId, jsonObj("id" to "p1", "outcome" to "PAID", "reference" to "R")), "blocking_fine")
-        // Indulto closes the fine, then FAILED settlement returns the reservation.
+        // A blocking fine prevents immediate approval/payment and does not move money.
+        fail(st, ev("gov-block", "payment.gov", govId, jsonObj("id" to "p1", "approve" to true, "reason" to "")), "blocking_fine")
+        fail(st, ev("bank-block", "payment.bank", bankId, jsonObj("id" to "p1", "approve" to true, "reason" to "")), "blocking_fine")
+        assertEquals(PaymentStatus.REQUESTED, st.paymentRequests.first().status)
+        assertEquals(2_000_000L, st.cajaCents)
+        // Indulto closes the fine; Bank rejection returns the reservation.
         st = apply(st, ev("ind", "fine.indulto", govId, jsonObj("fineId" to "f9", "full" to true, "reason" to "x")))
-        st = apply(st, ev("s-fail", "payment.settle", bankId, jsonObj("id" to "p1", "outcome" to "FAILED", "reference" to "no")))
-        assertEquals(PaymentStatus.FAILED, st.paymentRequests.first().status)
+        st = apply(st, ev("bank-rej", "payment.bank", bankId, jsonObj("id" to "p1", "approve" to false, "reason" to "no")))
+        assertEquals(PaymentStatus.REJECTED, st.paymentRequests.first().status)
         assertEquals(0L, st.accounts[m1]!!.reservedCents)
         assertEquals(20_000L, st.accounts[m1]!!.freeCents)
+        assertEquals(2_000_000L, st.cajaCents)
     }
 
     @Test fun rateNoticeCoverageAndEffectiveRate() {
@@ -765,12 +776,12 @@ class ReducerTest {
         val all = listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
         assertTrue(all.all { Roles.canSeeModule(Roles.GOVERNMENT, it) })
         assertEquals(
-            setOf("home", "bank", "jobs", "transfers", "settings"),
+            setOf("home", "bank", "jobs", "payments", "transfers", "settings"),
             all.filter { Roles.canSeeModule(Roles.BANK, it) }.toSet()
         )
-        assertEquals(listOf("home", "bank", "jobs", "transfers", "settings"), modulesFor(Roles.BANK))
+        assertEquals(listOf("home", "bank", "jobs", "payments", "transfers", "settings"), modulesFor(Roles.BANK))
         // Bank must not see fines, payments, members, ledger or government modules.
-        listOf("fines", "payments", "members", "ledger", "gov").forEach {
+        listOf("fines", "members", "ledger", "gov").forEach {
             assertFalse(Roles.canSeeModule(Roles.BANK, it))
         }
         // Every role's nav comes from the single modulesFor function.
@@ -802,7 +813,8 @@ class ReducerTest {
             "payment.request", "payment.cancel", "transfer.request"
         )
         val bankEvents = listOf(
-            "payroll.issue", "payment.bank", "payment.settle", "transfer.execute", "transfer.reject",
+            "payroll.issue", "payment.bank", "payment.settle", "payment.method.save", "payment.method.delete", "payment.method.seed",
+            "transfer.execute", "transfer.reject",
             "rate.set", "cash.move", "month.close", "minor.settle"
         )
         val sharedEvents = listOf("member.added", "member.recover")
@@ -837,6 +849,10 @@ class ReducerTest {
         fail(st, ev("gate-bank-minor", "payment.request", bankId, jsonObj("id" to "p1", "amountCents" to 100L, "method" to "Pix", "concept" to "x", "details" to "")), "forbidden")
         fail(st, ev("gate-observer", "member.role.set", obsId, jsonObj("memberId" to obsId, "role" to Roles.BANK)), "forbidden")
         fail(st, ev("gate-minor-gov", "budget.approve", m1, jsonObj("month" to "2026-02")), "forbidden")
+        assertTrue(Roles.canCreateEvent(Roles.GOVERNMENT, "app.update.status"))
+        assertTrue(Roles.canCreateEvent(Roles.BANK, "app.update.status"))
+        assertTrue(Roles.canCreateEvent(Roles.MINOR, "app.update.status"))
+        assertFalse(Roles.canCreateEvent(Roles.OBSERVER, "app.update.status"))
     }
 
     @Test fun memberRoleChangeRules() {
@@ -1091,16 +1107,14 @@ class ReducerTest {
         val req = st.paymentRequests.first { it.id == "p-photo" }
         assertEquals(photo, req.fields["pix_qr"])
         assertEquals(2, req.fieldDefs.size)
-        // Government approves -> minor can no longer cancel.
+        // Government approves and pays immediately; minor can no longer cancel; photo is stripped.
         st = apply(st, ev("p-gov", "payment.gov", govId, jsonObj("id" to "p-photo", "approve" to true, "reason" to "")))
-        fail(st, ev("p-cancel", "payment.cancel", m1, jsonObj("id" to "p-photo")), "invalid_status")
-        st = apply(st, ev("p-bank", "payment.bank", bankId, jsonObj("id" to "p-photo", "approve" to true, "reason" to "")))
-        // Bank settles: photo is stripped (temporary), reference is kept, amount is paid.
-        st = apply(st, ev("p-settle", "payment.settle", bankId, jsonObj("id" to "p-photo", "outcome" to "PAID", "reference" to "R1")))
         val paid = st.paymentRequests.first { it.id == "p-photo" }
         assertEquals(PaymentStatus.PAID, paid.status)
+        fail(st, ev("p-cancel", "payment.cancel", m1, jsonObj("id" to "p-photo")), "invalid_status")
         assertTrue(paid.fields["pix_qr"] == null)
         assertEquals("Libro", paid.codeOrConcept())
+        assertTrue(paid.realAmountCents > 0)
         // Rejected request also strips photo and returns reserved money.
         st = apply(st, ev("p-rej-req", "payment.request", m1, jsonObj("id" to "p-rej", "amountCents" to 2000L, "method" to "Pix", "concept" to "Cine", "details" to "", "fields" to jsonObj("pix_code" to "000201", "pix_qr" to photo))))
         val beforeRejectFree = st.accounts[m1]!!.freeCents
@@ -1116,6 +1130,33 @@ class ReducerTest {
     }
 
     private fun PaymentRequest.codeOrConcept(): String = concept
+
+    @Test fun builtInPaymentMethodsSeedAndRealCashPayout() {
+        var st = base(free1 = 20_000, caja = 1_000_000, ratePpm = 2_000_000)
+            .copy(paymentMethods = listOf(PaymentMethod("Pix")))
+        st = apply(st, ev("seed", "payment.method.seed", bankId, jsonObj()))
+        assertTrue(st.paymentMethods.any { it.name == "Pago Móvil" })
+        assertTrue(st.paymentMethods.any { it.name == "Transferencia bancaria" })
+        assertEquals(listOf("pm_banco", "pm_cedula", "pm_telefono", "monto"), st.paymentMethods.first { it.name == "Pago Móvil" }.fields.map { it.key })
+        assertTrue(st.paymentMethods.first { it.name == "Transferencia bancaria" }.fields.any { it.key == "tb_cuenta" })
+        fail(st, ev("seed-bank", "payment.method.seed", govId, jsonObj()), "forbidden")
+        fail(st, ev("seed-again", "payment.method.seed", bankId, jsonObj()), "methods_already_present")
+        // Pago Móvil requires bank code, cédula, phone and real amount field; amount shown/validated.
+        fail(st, ev("pm-missing", "payment.request", m1, jsonObj("id" to "pm0", "amountCents" to 2000L, "method" to "Pago Móvil", "concept" to "Recarga", "details" to "", "fields" to jsonObj("pm_banco" to "0102"))), "missing_payment_field")
+        st = apply(st, ev("pm-req", "payment.request", m1, jsonObj("id" to "pm1", "amountCents" to 2000L, "method" to "Pago Móvil", "concept" to "Recarga", "details" to "", "fields" to jsonObj("pm_banco" to "0102", "pm_cedula" to "V123", "pm_telefono" to "04141234567", "monto" to "1.00 real"))))
+        val req = st.paymentRequests.first { it.id == "pm1" }
+        assertEquals("1.00 real", req.fields["monto"])
+        assertEquals("0102", req.fields["pm_banco"])
+        // Rate 2 BRL per 1 real => 2000 BRL = 1000 real cents; immediate payout debits that from real cash.
+        val cajaBefore = st.cajaCents
+        st = apply(st, ev("pm-pay", "payment.gov", govId, jsonObj("id" to "pm1", "approve" to true, "reason" to "")))
+        val paid = st.paymentRequests.first { it.id == "pm1" }
+        assertEquals(PaymentStatus.PAID, paid.status)
+        assertEquals(2_000_000L, paid.rateUsedPpm)
+        assertEquals(1000L, paid.realAmountCents)
+        assertEquals(cajaBefore - 1000L, st.cajaCents)
+        assertEquals(0L, st.accounts[m1]!!.reservedCents)
+    }
 
     @Test fun memberDeleteEraseOrReturnMoneyAndLedgerDecimalDescriptions() {
         assertEquals("2.00 BRL", Reducer.money(200, "BRL"))

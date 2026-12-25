@@ -3,6 +3,7 @@ package dev.raas.migov
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -39,23 +40,23 @@ import kotlinx.serialization.json.put
 private fun paymentsGuide(lang: String): List<String> = listOf(
     t(
         lang,
-        "El menor pide un pago con monto, descripción breve, método y los datos del formulario del método (por ejemplo Pix: código copia e cola o foto del QR). Al pedirlo, el monto queda reservado y sale de su saldo libre.",
-        "O menor pede um pagamento com valor, descrição breve, método e os dados do formulário do método (por exemplo Pix: código copia e cola ou foto do QR). Ao pedir, o valor fica reservado e sai do saldo livre."
+        "El menor pide un pago con monto, descripción breve, método y los datos del formulario. El monto se descuenta de su saldo libre en moneda local y nunca puede ser mayor a ese saldo; se muestra su equivalente en dinero real según la tasa vigente.",
+        "O menor pede um pagamento com valor, descrição breve, método e os dados do formulário. O valor sai do saldo livre em moeda local e nunca pode ser maior que esse saldo; mostra-se o equivalente em dinheiro real conforme a taxa vigente."
     ),
     t(
         lang,
-        "Gobierno revisa y aprueba o rechaza la solicitud. Si aprueba, el menor ya no puede cancelarla. Después Banco valida y paga usando los datos/foto temporal del formulario.",
-        "Governo revisa e aprova ou recusa a solicitação. Se aprovar, o menor não pode mais cancelá-la. Depois o Banco valida e paga usando os dados/foto temporária do formulário."
+        "Gobierno o Banco aprueban y pagan en un solo paso: al aprobar se descuenta de la caja real el monto en dinero real (según la tasa) y se consume la reserva. Si rechazan, la reserva vuelve al menor. Ya no hay que validar y liquidar por separado.",
+        "Governo ou Banco aprovam e pagam em um só passo: ao aprovar desconta-se do caixa real o valor em dinheiro real (conforme a taxa) e consome-se a reserva. Se recusarem, a reserva volta ao menor. Não é mais preciso validar e liquidar separadamente."
     ),
     t(
         lang,
-        "Banco define los métodos de pago y sus formularios en Banco → Métodos de pago. Solo Banco ve la foto temporal adjunta y esa foto se borra cuando el pago se resuelve. Si Banco marca fallido, la reserva vuelve al menor.",
-        "Banco define os métodos de pagamento e seus formulários em Banco → Métodos de pagamento. Só o Banco vê a foto temporária anexada e essa foto é apagada quando o pagamento é resolvido. Se o Banco marcar falho, a reserva volta ao menor."
+        "Banco define los métodos y formularios en Banco → Métodos de pago: Pix (código copia e cola o foto del QR), Pago Móvil (código de banco, cédula, teléfono y monto real) y Transferencia bancaria (número de cuenta, tipo, banco y monto real). Solo Banco ve la foto temporal, que se borra al resolver el pago.",
+        "Banco define os métodos e formulários em Banco → Métodos de pagamento: Pix (código copia e cola ou foto do QR), Pago Móvil (código do banco, cédula, telefone e valor real) e Transferência bancária (número da conta, tipo, banco e valor real). Só o Banco vê a foto temporária, que é apagada ao resolver o pagamento."
     ),
     t(
         lang,
-        "Pagar un pago externo no cambia el presupuesto disponible (el saldo del menor ya estaba respaldado). Cada acción pide confirmación con su impacto.",
-        "Pagar um pagamento externo não muda o orçamento disponível (o saldo do menor já estava respaldado). Cada ação pede confirmação com seu impacto."
+        "Cada acción pide confirmación con su impacto y las aprobaciones piden PIN. Todo queda firmado en el Historial.",
+        "Cada ação pede confirmação com seu impacto e as aprovações pedem PIN. Tudo fica assinado no Histórico."
     )
 )
 
@@ -93,6 +94,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
     var localError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
     var showGuide by remember { mutableStateOf(false) }
+    var selectedMinorId by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         val key = pendingPhotoKey
@@ -152,6 +154,9 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
     val blocking = Reducer.hasBlockingFine(st, myId)
     val selectedMethod = activeMethods.firstOrNull { it.name == method } ?: st.paymentMethods.firstOrNull { it.name == method }
     val formDefs = selectedMethod?.formFields().orEmpty()
+    val effectiveRate = Reducer.effectiveRatePpm(st, System.currentTimeMillis())
+    val parsedAmount = parseAmountCents(amountText)
+    val realEstimate = if (parsedAmount != null && parsedAmount > 0 && effectiveRate > 0) Reducer.countryToRealCents(parsedAmount, effectiveRate) else 0L
 
     val subtitle = when (role) {
         Roles.MINOR -> t(lang, "Pide un pago; Gobierno aprueba y Banco paga.", "Peça um pagamento; Governo aprova e Banco paga.")
@@ -180,6 +185,23 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
             { -it.createdAt }
         )
     )
+
+    val selectedMinor = st.members.firstOrNull { it.deviceId == selectedMinorId }
+    BackHandler(enabled = !isMinor && selectedMinorId != null) { selectedMinorId = null }
+    if (!isMinor) {
+        if (selectedMinor != null) {
+            AdminMinorPaymentsScreen(
+                ui = ui, repo = repo, lang = lang, minor = selectedMinor,
+                isGov = isGov, isBank = isBank, onBack = { selectedMinorId = null }
+            )
+        } else {
+            AdminPaymentsHub(
+                ui = ui, repo = repo, lang = lang, st = st,
+                onOpenMinor = { selectedMinorId = it.deviceId }
+            )
+        }
+        return
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -238,6 +260,16 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                         NoticeTip(t(lang, "Saldo libre disponible: ${fmtMoney(myAcc.freeCents, st.currency)}. No puedes pedir un pago mayor a ese saldo.", "Saldo livre disponível: ${fmtMoney(myAcc.freeCents, st.currency)}. Você não pode pedir um pagamento maior que esse saldo."))
                         Spacer(Modifier.height(4.dp))
                         Field(t(lang, "Monto (${st.currency})", "Valor (${st.currency})"), amountText, { amountText = it; localError = null }, numeric = true)
+                        if (parsedAmount != null && parsedAmount > 0) {
+                            NoticeTip(
+                                t(
+                                    lang,
+                                    "Equivale a ${fmtMoney(realEstimate, "real")} en dinero real (tasa vigente ${fmtPpm(effectiveRate)}). El Banco paga ese monto real al aprobar.",
+                                    "Equivale a ${fmtMoney(realEstimate, "real")} em dinheiro real (taxa vigente ${fmtPpm(effectiveRate)}). O Banco paga esse valor real ao aprovar."
+                                )
+                            )
+                            Spacer(Modifier.height(4.dp))
+                        }
                         Field(t(lang, "Descripción breve", "Descrição breve"), concept, { concept = it; localError = null })
                         Spacer(Modifier.height(4.dp))
                         Text(t(lang, "Método de pago", "Método de pagamento"), style = MaterialTheme.typography.labelMedium)
@@ -248,7 +280,13 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                             formDefs.forEach { def ->
                                 val value = fieldValues[def.key].orEmpty()
                                 val label = def.label + if (def.required) " *" else ""
-                                when (def.type) {
+                                if (def.key == "monto") {
+                                    InfoRow(
+                                        label,
+                                        if (realEstimate > 0) "≈ ${fmtMoney(realEstimate, "real")} (" + t(lang, "según tasa", "conforme taxa") + " ${fmtPpm(effectiveRate)})" else t(lang, "Escribe el monto arriba", "Digite o valor acima"),
+                                        emphasize = true
+                                    )
+                                } else when (def.type) {
                                     PaymentFieldType.PHOTO -> {
                                         Spacer(Modifier.height(4.dp))
                                         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -305,7 +343,11 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                                 localError = null
                                 val cents = parseAmountCents(amountText)
                                 val methodObj = selectedMethod ?: PaymentMethod(method)
-                                val fieldErr = if (cents != null && cents > 0 && concept.isNotBlank()) Reducer.paymentFieldsError(methodObj, fieldValues) else null
+                                val realNow = if (cents != null && cents > 0 && effectiveRate > 0) Reducer.countryToRealCents(cents, effectiveRate) else 0L
+                                val submitValues = if (formDefs.any { it.key == "monto" }) {
+                                    fieldValues + ("monto" to Reducer.money(realNow, "real"))
+                                } else fieldValues
+                                val fieldErr = if (cents != null && cents > 0 && concept.isNotBlank()) Reducer.paymentFieldsError(methodObj, submitValues) else null
                                 when {
                                     cents == null || cents <= 0 -> localError = "invalid_amount"
                                     cents > myAcc.freeCents -> localError = "insufficient_free"
@@ -315,7 +357,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                                     else -> {
                                         val newFree = (myAcc.freeCents - cents).coerceAtLeast(0L)
                                         val fieldsJson = buildJsonObject {
-                                            fieldValues.forEach { (k, v) -> if (v.isNotBlank()) put(k, JsonPrimitive(v.trim())) }
+                                            submitValues.forEach { (k, v) -> if (v.isNotBlank()) put(k, JsonPrimitive(v.trim())) }
                                         }
                                         repo.proposeChange(
                                             type = "payment.request",
@@ -329,7 +371,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                                             ),
                                             title = t(lang, "Pedir pago: ${concept.trim()}", "Pedir pagamento: ${concept.trim()}"),
                                             impacts = listOf(
-                                                t(lang, "Monto ${fmtMoney(cents, st.currency)} por ${methodObj.name}. Descripción: ${concept.trim()}.", "Valor ${fmtMoney(cents, st.currency)} por ${methodObj.name}. Descrição: ${concept.trim()}."),
+                                                t(lang, "Monto ${fmtMoney(cents, st.currency)} (≈ ${fmtMoney(realNow, "real")} a tasa ${fmtPpm(effectiveRate)}) por ${methodObj.name}. Descripción: ${concept.trim()}.", "Valor ${fmtMoney(cents, st.currency)} (≈ ${fmtMoney(realNow, "real")} pela taxa ${fmtPpm(effectiveRate)}) por ${methodObj.name}. Descrição: ${concept.trim()}."),
                                                 t(
                                                     lang,
                                                     "Se reserva ese monto: saldo libre ${fmtMoney(myAcc.freeCents, st.currency)} → ${fmtMoney(newFree, st.currency)}; reservado ${fmtMoney(myAcc.reservedCents, st.currency)} → ${fmtMoney(myAcc.reservedCents + cents, st.currency)}.",
@@ -422,196 +464,6 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
             }
         }
 
-        if (!isMinor) {
-            if (st.paymentRequests.isEmpty()) {
-                item { EmptyState(lang, "No hay solicitudes de pago.", "Não há solicitações de pagamento.") }
-            }
-            items(ordered, key = { "admin-${it.id}" }) { req ->
-                val isOwner = isMinor && req.minorId == myId && me?.settled != true
-                SectionCard {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                        Text(req.concept, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        StatusPill(statusName(lang, req.status), paymentTone(req.status))
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text("${nameOf(req.minorId)} · ${fmtTime(req.createdAt)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(10.dp))
-                    Text(fmtMoney(req.amountCents, st.currency), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                    InfoRow(t(lang, "Método", "Método"), req.method)
-                    PaymentFieldsView(req, if (isBank) Roles.BANK else role, lang)
-                    if (req.details.isNotBlank()) Text(req.details, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (req.govBy.isNotBlank()) InfoRow(t(lang, "Gobierno", "Governo"), nameOf(req.govBy) + if (req.govReason.isNotBlank()) " · ${req.govReason}" else "")
-                    if (req.bankBy.isNotBlank()) InfoRow(t(lang, "Banco", "Banco"), nameOf(req.bankBy) + if (req.bankReason.isNotBlank()) " · ${req.bankReason}" else "")
-                    if (req.status == PaymentStatus.PAID) {
-                        InfoRow(t(lang, "Pagado real", "Pago real"), fmtMoney(req.realAmountCents, t(lang, "real", "real")))
-                        InfoRow(t(lang, "Tasa usada", "Taxa usada"), fmtPpm(req.rateUsedPpm))
-                        if (req.reference.isNotBlank()) InfoRow(t(lang, "Referencia", "Referência"), req.reference)
-                    }
-                    if (isOwner && req.status == PaymentStatus.REQUESTED) {
-                        Spacer(Modifier.height(8.dp))
-                        SecondaryButton(
-                            text = t(lang, "Cancelar solicitud", "Cancelar solicitação"),
-                            onClick = {
-                                repo.proposeChange(
-                                    type = "payment.cancel",
-                                    payload = jsonObj("id" to req.id),
-                                    title = t(lang, "Cancelar solicitud de pago", "Cancelar solicitação de pagamento"),
-                                    impacts = listOf(
-                                        t(lang, "La solicitud «${req.concept}» se cancela y ya no se pagará.", "A solicitação «${req.concept}» é cancelada e não será mais paga."),
-                                        t(lang, "Se libera la reserva de ${fmtMoney(req.amountCents, st.currency)} y vuelve a tu saldo libre.", "A reserva de ${fmtMoney(req.amountCents, st.currency)} é liberada e volta ao seu saldo livre."),
-                                        t(lang, "Queda en el Historial.", "Fica no Histórico.")
-                                    ),
-                                    confirmLabel = t(lang, "Cancelar solicitud", "Cancelar solicitação")
-                                )
-                            }
-                        )
-                    }
-                    if (isGov && req.status == PaymentStatus.REQUESTED) {
-                        Spacer(Modifier.height(8.dp))
-                        PrimaryButton(
-                            text = t(lang, "Aprobar", "Aprovar"),
-                            onClick = {
-                                repo.proposeChange(
-                                    type = "payment.gov",
-                                    payload = jsonObj("id" to req.id, "approve" to true, "reason" to ""),
-                                    title = t(lang, "Aprobar pago «${req.concept}»", "Aprovar pagamento «${req.concept}»"),
-                                    impacts = listOf(
-                                        t(lang, "Apruebas la solicitud de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)} (${req.method}).", "Você aprova a solicitação de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)} (${req.method})."),
-                                        t(lang, "Pasa a Banco para validar y pagar. El menor ya no podrá cancelarla. Aprobar no mueve dinero todavía; el monto sigue reservado.", "Passa ao Banco para validar e pagar. O menor não poderá mais cancelá-la. Aprovar não move dinheiro ainda; o valor continua reservado."),
-                                        t(lang, "Queda firmado en el Historial y requiere tu PIN.", "Fica assinado no Histórico e requer seu PIN.")
-                                    ),
-                                    confirmLabel = t(lang, "Aprobar pago", "Aprovar pagamento")
-                                )
-                            }
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        SecondaryButton(
-                            text = t(lang, "Rechazar", "Recusar"),
-                            onClick = {
-                                prompt = PromptSpec(
-                                    title = t(lang, "Rechazar pago (Gobierno)", "Recusar pagamento (Governo)"),
-                                    fields = listOf(t(lang, "Motivo", "Motivo") to ""),
-                                    confirmLabel = t(lang, "Rechazar", "Recusar")
-                                ) { vals ->
-                                    prompt = null
-                                    val reason = vals.getOrElse(0) { "" }.trim()
-                                    repo.proposeChange(
-                                        type = "payment.gov",
-                                        payload = jsonObj("id" to req.id, "approve" to false, "reason" to reason),
-                                        title = t(lang, "Rechazar pago «${req.concept}»", "Recusar pagamento «${req.concept}»"),
-                                        impacts = listOf(
-                                            t(lang, "Rechazas la solicitud de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)}.", "Você recusa a solicitação de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)}."),
-                                            t(lang, "Se libera la reserva y el monto vuelve al saldo libre del menor. La foto temporal se borra.", "A reserva é liberada e o valor volta ao saldo livre do menor. A foto temporária é apagada."),
-                                            t(lang, "Motivo: ${reason.ifBlank { t(lang, "sin motivo", "sem motivo") }}. Queda en el Historial.", "Motivo: ${reason.ifBlank { t(lang, "sem motivo", "sem motivo") }}. Fica no Histórico.")
-                                        ),
-                                        confirmLabel = t(lang, "Rechazar pago", "Recusar pagamento")
-                                    )
-                                }
-                            }
-                        )
-                    }
-                    if (isBank && req.status == PaymentStatus.GOV_APPROVED) {
-                        Spacer(Modifier.height(8.dp))
-                        PrimaryButton(
-                            text = t(lang, "Validar", "Validar"),
-                            onClick = {
-                                repo.proposeChange(
-                                    type = "payment.bank",
-                                    payload = jsonObj("id" to req.id, "approve" to true, "reason" to ""),
-                                    title = t(lang, "Validar pago «${req.concept}»", "Validar pagamento «${req.concept}»"),
-                                    impacts = listOf(
-                                        t(lang, "Validas la solicitud aprobada de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)} (${req.method}).", "Você valida a solicitação aprovada de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)} (${req.method})."),
-                                        t(lang, "Queda lista para confirmar el pago real. Validar no mueve dinero todavía; el monto sigue reservado.", "Fica pronta para confirmar o pagamento real. Validar não move dinheiro ainda; o valor continua reservado."),
-                                        t(lang, "Queda firmado en el Historial y requiere tu PIN.", "Fica assinado no Histórico e requer seu PIN.")
-                                    ),
-                                    confirmLabel = t(lang, "Validar pago", "Validar pagamento")
-                                )
-                            }
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        SecondaryButton(
-                            text = t(lang, "Rechazar", "Recusar"),
-                            onClick = {
-                                prompt = PromptSpec(
-                                    title = t(lang, "Bloquear/rechazar pago (Banco)", "Bloquear/recusar pagamento (Banco)"),
-                                    fields = listOf(t(lang, "Motivo", "Motivo") to ""),
-                                    confirmLabel = t(lang, "Rechazar", "Recusar")
-                                ) { vals ->
-                                    prompt = null
-                                    val reason = vals.getOrElse(0) { "" }.trim()
-                                    repo.proposeChange(
-                                        type = "payment.bank",
-                                        payload = jsonObj("id" to req.id, "approve" to false, "reason" to reason),
-                                        title = t(lang, "Bloquear pago «${req.concept}»", "Bloquear pagamento «${req.concept}»"),
-                                        impacts = listOf(
-                                            t(lang, "Bloqueas la solicitud de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)}.", "Você bloqueia a solicitação de ${nameOf(req.minorId)} por ${fmtMoney(req.amountCents, st.currency)}."),
-                                            t(lang, "Se libera la reserva y el monto vuelve al saldo libre del menor. La foto temporal se borra.", "A reserva é liberada e o valor volta ao saldo livre do menor. A foto temporária é apagada."),
-                                            t(lang, "Motivo: ${reason.ifBlank { t(lang, "sin motivo", "sem motivo") }}. Queda en el Historial.", "Motivo: ${reason.ifBlank { t(lang, "sem motivo", "sem motivo") }}. Fica no Histórico.")
-                                        ),
-                                        confirmLabel = t(lang, "Rechazar pago", "Recusar pagamento")
-                                    )
-                                }
-                            }
-                        )
-                    }
-                    if (isBank && req.status == PaymentStatus.READY) {
-                        Spacer(Modifier.height(8.dp))
-                        PrimaryButton(
-                            text = t(lang, "Confirmar pago realizado", "Confirmar pagamento realizado"),
-                            onClick = {
-                                prompt = PromptSpec(
-                                    title = t(lang, "Confirmar pago realizado", "Confirmar pagamento realizado"),
-                                    fields = listOf(t(lang, "Referencia", "Referência") to "pago-${shortId(req.id)}"),
-                                    confirmLabel = t(lang, "Marcar pagado", "Marcar pago")
-                                ) { vals ->
-                                    prompt = null
-                                    val reference = vals.getOrElse(0) { "" }.trim()
-                                    val rate = Reducer.effectiveRatePpm(st, System.currentTimeMillis())
-                                    val real = if (rate > 0) req.amountCents * 1_000_000L / rate else 0L
-                                    repo.proposeChange(
-                                        type = "payment.settle",
-                                        payload = jsonObj("id" to req.id, "outcome" to "PAID", "reference" to reference),
-                                        title = t(lang, "Confirmar pago real de «${req.concept}»", "Confirmar pagamento real de «${req.concept}»"),
-                                        impacts = listOf(
-                                            t(lang, "Marcas como pagado el pago de ${fmtMoney(req.amountCents, st.currency)} a ${nameOf(req.minorId)} (${req.method}). Referencia: ${reference.ifBlank { "—" }}.", "Você marca como pago o pagamento de ${fmtMoney(req.amountCents, st.currency)} a ${nameOf(req.minorId)} (${req.method}). Referência: ${reference.ifBlank { "—" }}."),
-                                            t(lang, "Se descuentan ~${fmtMoney(real, "real")} de la caja real a la tasa vigente (${fmtPpm(rate)}) y se consume la reserva del menor; no cambia el presupuesto disponible.", "Descontam-se ~${fmtMoney(real, "real")} do caixa real pela taxa vigente (${fmtPpm(rate)}) e consome-se a reserva do menor; não muda o orçamento disponível."),
-                                            t(lang, "Exige cobertura ≥ 100% y que el menor no tenga multa bloqueante; si no, se rechaza. La foto temporal se borra al resolver.", "Exige cobertura ≥ 100% e que o menor não tenha multa bloqueante; se não, é recusado. A foto temporária se apaga ao resolver."),
-                                            t(lang, "Queda firmado en el Historial y requiere tu PIN.", "Fica assinado no Histórico e requer seu PIN.")
-                                        ),
-                                        confirmLabel = t(lang, "Marcar pagado", "Marcar pago")
-                                    )
-                                }
-                            }
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        SecondaryButton(
-                            text = t(lang, "Marcar pago fallido", "Marcar pagamento falho"),
-                            onClick = {
-                                prompt = PromptSpec(
-                                    title = t(lang, "Marcar pago fallido (libera reserva)", "Marcar pagamento falho (libera reserva)"),
-                                    fields = listOf(t(lang, "Referencia / motivo", "Referência / motivo") to ""),
-                                    confirmLabel = t(lang, "Marcar fallido", "Marcar falho")
-                                ) { vals ->
-                                    prompt = null
-                                    val reference = vals.getOrElse(0) { "" }.trim()
-                                    repo.proposeChange(
-                                        type = "payment.settle",
-                                        payload = jsonObj("id" to req.id, "outcome" to "FAILED", "reference" to reference),
-                                        title = t(lang, "Marcar pago fallido", "Marcar pagamento falho"),
-                                        impacts = listOf(
-                                            t(lang, "El pago de ${fmtMoney(req.amountCents, st.currency)} a ${nameOf(req.minorId)} se marca como fallido" + if (reference.isNotBlank()) " · referencia/motivo: $reference" else ".", "O pagamento de ${fmtMoney(req.amountCents, st.currency)} a ${nameOf(req.minorId)} é marcado como falho" + if (reference.isNotBlank()) " · referência/motivo: $reference" else "."),
-                                            t(lang, "Se libera la reserva de ${fmtMoney(req.amountCents, st.currency)} y vuelve al saldo libre del menor. No se toca la caja real. La foto temporal se borra.", "A reserva de ${fmtMoney(req.amountCents, st.currency)} é liberada e volta ao saldo livre do menor. O caixa real não é tocado. A foto temporária se apaga."),
-                                            t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
-                                        ),
-                                        confirmLabel = t(lang, "Marcar fallido", "Marcar falho")
-                                    )
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        }
     }
     prompt?.let { spec -> InputDialog(spec = spec, lang = lang, onDismiss = { prompt = null }) }
     if (showGuide) {
@@ -622,6 +474,258 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
             onDismiss = { showGuide = false }
         )
     }
+}
+
+@Composable
+private fun AdminPaymentsHub(
+    ui: UiState,
+    repo: Repository,
+    lang: String,
+    st: CountryState,
+    onOpenMinor: (Member) -> Unit
+) {
+    val minors = st.members.filter { it.role == Roles.MINOR }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            ModuleHeader(
+                Icons.AutoMirrored.Filled.Send,
+                t(lang, "Pagos", "Pagamentos"),
+                t(lang, "Pagos agrupados por menor; aprobar paga de inmediato.", "Pagamentos agrupados por menor; aprovar paga na hora."),
+                onHelp = null
+            )
+        }
+        item {
+            FirstTimeGuide(
+                title = t(lang, "Cómo funcionan los pagos", "Como funcionam os pagamentos"),
+                lines = paymentsGuide(lang).take(3),
+                lang = lang,
+                seen = "payments" in ui.data.seenGuides,
+                onSeen = { repo.markGuideSeen("payments") }
+            )
+        }
+        item {
+            NoticeTip(
+                t(
+                    lang,
+                    "Elige un menor para ver sus solicitudes pendientes, pagos aprobados y rechazados. Al aprobar una solicitud, el pago se ejecuta de inmediato desde la caja real en dinero real según la tasa vigente.",
+                    "Escolha um menor para ver suas solicitações pendentes, pagamentos aprovados e recusados. Ao aprovar uma solicitação, o pagamento é executado na hora do caixa real em dinheiro real conforme a taxa vigente."
+                )
+            )
+        }
+        item {
+            Text(
+                t(lang, "Menores", "Menores"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
+        }
+        if (minors.isEmpty()) {
+            item { EmptyState(lang, "No hay menores registrados.", "Não há menores registrados.") }
+        }
+        items(minors, key = { it.deviceId }) { m ->
+            val mine = st.paymentRequests.filter { it.minorId == m.deviceId }
+            val pendingCount = mine.count { it.status in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY) }
+            val approvedTotal = mine.filter { it.status == PaymentStatus.PAID }.sumOf { it.amountCents }
+            val rejectedCount = mine.count { it.status in REJECTED_STATUSES }
+            ActionRow(
+                icon = Icons.AutoMirrored.Filled.Send,
+                title = m.name,
+                subtitle = t(
+                    lang,
+                    "Pendientes $pendingCount · Pagados ${fmtMoney(approvedTotal, st.currency)} · Rechazados $rejectedCount",
+                    "Pendentes $pendingCount · Pagos ${fmtMoney(approvedTotal, st.currency)} · Recusados $rejectedCount"
+                ),
+                onClick = { onOpenMinor(m) },
+                tone = if (pendingCount > 0) Tone.WARNING else Tone.PRIMARY
+            )
+        }
+    }
+}
+
+@Composable
+private fun AdminMinorPaymentsScreen(
+    ui: UiState,
+    repo: Repository,
+    lang: String,
+    minor: Member,
+    isGov: Boolean,
+    isBank: Boolean,
+    onBack: () -> Unit
+) {
+    val st = ui.state ?: return
+    val mine = st.paymentRequests.filter { it.minorId == minor.deviceId }
+    val pending = mine.filter { it.status in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY) }.sortedByDescending { it.createdAt }
+    val paid = mine.filter { it.status == PaymentStatus.PAID }.sortedByDescending { it.createdAt }
+    val rejected = mine.filter { it.status in REJECTED_STATUSES || it.status == PaymentStatus.CANCELLED }.sortedByDescending { it.createdAt }
+    val acc = st.accounts[minor.deviceId] ?: Account(minor.deviceId)
+    val totalPaid = paid.sumOf { it.amountCents }
+    val totalRejected = mine.filter { it.status in REJECTED_STATUSES }.sumOf { it.amountCents }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.AutoMirrored.Filled.Send,
+                t(lang, "Pagos de ${minor.name}", "Pagamentos de ${minor.name}"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Aprobar y pagar es un solo paso; el dinero sale de la caja real.", "Aprovar e pagar é um só passo; o dinheiro sai do caixa real.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Resumen", "Resumo")) {
+                InfoRow(t(lang, "Saldo libre", "Saldo livre"), fmtMoney(acc.freeCents, st.currency))
+                InfoRow(t(lang, "Reservado", "Reservado"), fmtMoney(acc.reservedCents, st.currency))
+                InfoRow(t(lang, "Total pagado (aprobados)", "Total pago (aprovados)"), fmtMoney(totalPaid, st.currency), emphasize = true)
+                InfoRow(t(lang, "Total rechazado", "Total recusado"), fmtMoney(totalRejected, st.currency))
+            }
+        }
+        item {
+            Text(
+                t(lang, "Solicitudes pendientes", "Solicitações pendentes"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
+        }
+        if (pending.isEmpty()) {
+            item { NoticeTip(t(lang, "No hay solicitudes pendientes de ${minor.name}.", "Não há solicitações pendentes de ${minor.name}.")) }
+        }
+        items(pending, key = { "admin-p-${it.id}" }) { req ->
+            AdminPendingPaymentCard(req = req, st = st, repo = repo, lang = lang, isGov = isGov, isBank = isBank, currency = st.currency)
+        }
+        item {
+            Text(
+                t(lang, "Pagos aprobados / pagados", "Pagamentos aprovados / pagos"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
+        }
+        if (paid.isEmpty()) {
+            item { NoticeTip(t(lang, "Aún no hay pagos aprobados para ${minor.name}.", "Ainda não há pagamentos aprovados para ${minor.name}.")) }
+        }
+        items(paid, key = { "admin-ok-${it.id}" }) { req ->
+            SectionCard {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(fmtMoney(req.amountCents, st.currency), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text(req.concept, style = MaterialTheme.typography.bodyMedium)
+                        Text(fmtTime(req.createdAt).take(10) + " · ${req.method}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        StatusPill(statusName(lang, req.status), paymentTone(req.status))
+                        Text(t(lang, "Pagado real ", "Pago real ") + fmtMoney(req.realAmountCents, "real"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                PaymentFieldsView(req, if (isBank) Roles.BANK else Roles.GOVERNMENT, lang)
+            }
+        }
+        item {
+            Text(
+                t(lang, "Pagos rechazados", "Pagamentos recusados"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 6.dp, start = 4.dp)
+            )
+        }
+        if (rejected.isEmpty()) {
+            item { NoticeTip(t(lang, "No hay pagos rechazados para ${minor.name}.", "Não há pagamentos recusados para ${minor.name}.")) }
+        }
+        items(rejected, key = { "admin-rej-${it.id}" }) { req ->
+            MinorPaymentResultCard(req, st.currency, lang)
+        }
+    }
+}
+
+@Composable
+private fun AdminPendingPaymentCard(
+    req: PaymentRequest,
+    st: CountryState,
+    repo: Repository,
+    lang: String,
+    isGov: Boolean,
+    isBank: Boolean,
+    currency: String
+) {
+    var prompt by remember(req.id) { mutableStateOf<PromptSpec?>(null) }
+    var localError by remember(req.id) { mutableStateOf<String?>(null) }
+    val canApprove = isBank || (isGov && req.status == PaymentStatus.REQUESTED)
+    val eventType = if (isGov && req.status == PaymentStatus.REQUESTED) "payment.gov" else "payment.bank"
+    val now = System.currentTimeMillis()
+    val rate = Reducer.effectiveRatePpm(st, now)
+    val real = if (rate > 0) Reducer.countryToRealCents(req.amountCents, rate) else 0L
+
+    SectionCard {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Text(req.concept, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            StatusPill(statusName(lang, req.status), paymentTone(req.status))
+        }
+        Text(fmtTime(req.createdAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        Text(fmtMoney(req.amountCents, currency), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+        InfoRow(t(lang, "Método", "Método"), req.method)
+        InfoRow(t(lang, "Monto en dinero real", "Valor em dinheiro real"), "${fmtMoney(real, "real")} · " + t(lang, "tasa", "taxa") + " ${fmtPpm(rate)}", emphasize = true)
+        PaymentFieldsView(req, if (isBank) Roles.BANK else Roles.GOVERNMENT, lang)
+        if (!canApprove) {
+            NoticeTip(t(lang, "Solo Gobierno o Banco pueden aprobar y pagar esta solicitud.", "Só Governo ou Banco podem aprovar e pagar esta solicitação."))
+        }
+        if (localError != null) ErrorLine(errorText(lang, localError!!))
+        if (canApprove) {
+            Spacer(Modifier.height(6.dp))
+            PrimaryButton(
+                text = t(lang, "Aprobar y pagar", "Aprovar e pagar"),
+                onClick = {
+                    repo.proposeChange(
+                        type = eventType,
+                        payload = jsonObj("id" to req.id, "approve" to true, "reason" to "", "reference" to "auto-${shortId(req.id)}"),
+                        title = t(lang, "Aprobar y pagar «${req.concept}»", "Aprovar e pagar «${req.concept}»"),
+                        impacts = listOf(
+                            t(lang, "Al aprobar se paga de inmediato ${fmtMoney(req.amountCents, currency)} (${fmtMoney(real, "real")} a la tasa ${fmtPpm(rate)}) por ${req.method}.", "Ao aprovar paga-se na hora ${fmtMoney(req.amountCents, currency)} (${fmtMoney(real, "real")} pela taxa ${fmtPpm(rate)}) por ${req.method}."),
+                            t(lang, "Salen ${fmtMoney(real, "real")} de la caja real (${fmtMoney(st.cajaCents, currency)} → ${fmtMoney(st.cajaCents - real, currency)}); se consume la reserva de ${fmtMoney(req.amountCents, currency)}. El presupuesto disponible no cambia.", "Saem ${fmtMoney(real, "real")} do caixa real (${fmtMoney(st.cajaCents, currency)} → ${fmtMoney(st.cajaCents - real, currency)}); consome-se a reserva de ${fmtMoney(req.amountCents, currency)}. O orçamento disponível não muda."),
+                            t(lang, "Exige caja suficiente, cobertura ≥ 100% y que el menor no tenga multa bloqueante. La foto temporal se borra.", "Exige caixa suficiente, cobertura ≥ 100% e que o menor não tenha multa bloqueante. A foto temporária é apagada."),
+                            t(lang, "Queda firmado en el Historial y requiere tu PIN.", "Fica assinado no Histórico e requer seu PIN.")
+                        ),
+                        confirmLabel = t(lang, "Aprobar y pagar", "Aprovar e pagar")
+                    )
+                }
+            )
+            Spacer(Modifier.height(4.dp))
+            SecondaryButton(
+                text = t(lang, "Rechazar", "Recusar"),
+                onClick = {
+                    prompt = PromptSpec(
+                        title = t(lang, "Rechazar pago", "Recusar pagamento"),
+                        fields = listOf(t(lang, "Motivo", "Motivo") to ""),
+                        confirmLabel = t(lang, "Rechazar", "Recusar")
+                    ) { vals ->
+                        prompt = null
+                        val reason = vals.getOrElse(0) { "" }.trim()
+                        repo.proposeChange(
+                            type = eventType,
+                            payload = jsonObj("id" to req.id, "approve" to false, "reason" to reason),
+                            title = t(lang, "Rechazar pago «${req.concept}»", "Recusar pagamento «${req.concept}»"),
+                            impacts = listOf(
+                                t(lang, "Se rechaza la solicitud de ${fmtMoney(req.amountCents, currency)} y se libera la reserva al saldo libre del menor.", "Recusa-se a solicitação de ${fmtMoney(req.amountCents, currency)} e libera-se a reserva ao saldo livre do menor."),
+                                t(lang, "No se toca la caja real. La foto temporal se borra.", "O caixa real não é tocado. A foto temporária é apagada."),
+                                t(lang, "Motivo: ${reason.ifBlank { t(lang, "sin motivo", "sem motivo") }}. Queda firmado en el Historial.", "Motivo: ${reason.ifBlank { t(lang, "sem motivo", "sem motivo") }}. Fica assinado no Histórico.")
+                            ),
+                            confirmLabel = t(lang, "Rechazar pago", "Recusar pagamento")
+                        )
+                    }
+                }
+            )
+        }
+    }
+    prompt?.let { spec -> InputDialog(spec = spec, lang = lang, onDismiss = { prompt = null }) }
 }
 
 /** Compact result card for a minor: amount, short description and date only. */

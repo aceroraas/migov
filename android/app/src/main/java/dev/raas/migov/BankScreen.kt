@@ -69,8 +69,8 @@ private fun bankGuide(lang: String): List<String> = listOf(
     ),
     t(
         lang,
-        "Nómina: paga trabajos confirmados en la pestaña Nómina. Pagos: valida y liquida las solicitudes aprobadas en Caja → Pagos por liquidar. Transferencias: ejecuta en Transferir. Mayores: liquida la cuenta de un menor en Liquidación; es definitiva.",
-        "Folha: pague trabalhos confirmados na aba Folha. Pagamentos: valide e liquide as solicitações aprovadas em Caixa → Pagamentos por liquidar. Transferências: execute em Transferir. Maiores: liquide a conta de um menor em Liquidação; é definitiva."
+        "Nómina: paga trabajos confirmados en la pestaña Nómina. Pagos: aprueba y paga en un solo paso en la pestaña Pagos, agrupados por menor y en dinero real según la tasa. Transferencias: ejecuta en Transferir. Mayores: liquida la cuenta de un menor en Liquidación; es definitiva.",
+        "Folha: pague trabalhos confirmados na aba Folha. Pagamentos: aprove e pague em um só passo na aba Pagamentos, agrupados por menor e em dinheiro real conforme a taxa. Transferências: execute em Transferir. Maiores: liquide a conta de um menor em Liquidação; é definitiva."
     )
 )
 
@@ -169,17 +169,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                     tone = if (budgetApproved) Tone.SUCCESS else Tone.WARNING
                 )
             }
-            if (isBank) {
-                item {
-                    ActionRow(
-                        icon = BankSection.PAYMENTS.icon,
-                        title = t(lang, "Pagos por liquidar", "Pagamentos por liquidar"),
-                        subtitle = if (payableCount == 0) t(lang, "Nada pendiente", "Nada pendente") else t(lang, "$payableCount pago(s) esperando al Banco", "$payableCount pagamento(s) esperando o Banco"),
-                        onClick = { sectionId = BankSection.PAYMENTS.id },
-                        tone = if (payableCount == 0) Tone.NEUTRAL else Tone.WARNING
-                    )
-                }
-            }
+
             item {
                 ActionRow(
                     icon = BankSection.CLOSE.icon,
@@ -998,6 +988,27 @@ private fun BankMethodsScreen(ui: UiState, repo: Repository, lang: String, onBac
                         editorOpen = true
                     }
                 )
+            }
+            val missingBuiltins = defaultPaymentMethods().filter { dm -> st.paymentMethods.none { it.name.equals(dm.name, ignoreCase = true) } }
+            if (missingBuiltins.isNotEmpty()) {
+                item {
+                    SecondaryButton(
+                        text = t(lang, "Agregar métodos integrados: " + missingBuiltins.joinToString(", ") { it.name }, "Adicionar métodos integrados: " + missingBuiltins.joinToString(", ") { it.name }),
+                        onClick = {
+                            repo.proposeChange(
+                                type = "payment.method.seed",
+                                payload = jsonObj(),
+                                title = t(lang, "Agregar métodos de pago integrados", "Adicionar métodos de pagamento integrados"),
+                                impacts = listOf(
+                                    t(lang, "Se agregan los métodos integrados que falten: " + missingBuiltins.joinToString(", ") { it.name } + ".", "São adicionados os métodos integrados que faltam: " + missingBuiltins.joinToString(", ") { it.name } + "."),
+                                    t(lang, "Pago Móvil y Transferencia bancaria piden el monto real según la tasa; Pix pide código o foto del QR.", "Pago Móvil e Transferência bancária pedem o valor real conforme a taxa; Pix pede código ou foto do QR."),
+                                    t(lang, "No sobrescribe métodos existentes. Requiere tu PIN.", "Não sobrescreve métodos existentes. Requer seu PIN.")
+                                ),
+                                confirmLabel = t(lang, "Agregar métodos", "Adicionar métodos")
+                            )
+                        }
+                    )
+                }
             }
             if (st.paymentMethods.isEmpty()) {
                 item { EmptyState(lang, "No hay métodos de pago configurados.", "Não há métodos de pagamento configurados.") }

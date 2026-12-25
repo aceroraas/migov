@@ -1835,7 +1835,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val ALWAYS_PIN_TYPES = setOf(
             "job.publish",
             "payment.gov", "payment.bank", "payment.settle",
-            "payment.method.save", "payment.method.delete",
+            "payment.method.save", "payment.method.delete", "payment.method.seed",
             "budget.approve", "cash.move",
             "minor.settle",
             "rate.set", "member.role.set", "member.recover", "member.delete",

@@ -427,8 +427,8 @@ private fun SettingsDeviceScreen(ui: UiState, repo: Repository, lang: String, ro
                                 )
                                 Roles.BANK -> t(
                                     lang,
-                                    "Como Banco ves Saldos, Caja (caja real, tasa, presupuesto, cierre y pagos por liquidar), Nómina y Transferencias por ejecutar, además de Ajustes del dispositivo. No ves multas, miembros ni Gobierno.",
-                                    "Como Banco você vê Saldos, Caixa (caixa real, taxa, orçamento, fechamento e pagamentos por liquidar), Folha e Transferências por executar, além de Ajustes do aparelho. Não vê multas, membros nem Governo."
+                                    "Como Banco ves Saldos, Caja (caja real, tasa, presupuesto, cierre, métodos de pago y liquidación), Nómina, Pagos (agrupados por menor; apruebas y pagas en un paso) y Transferencias por ejecutar, además de Ajustes del dispositivo. No ves multas, miembros ni Gobierno.",
+                                    "Como Banco você vê Saldos, Caixa (caixa real, taxa, orçamento, fechamento, métodos de pagamento e liquidação), Folha, Pagamentos (agrupados por menor; você aprova e paga em um passo) e Transferências por executar, além de Ajustes do aparelho. Não vê multas, membros nem Governo."
                                 )
                                 Roles.OBSERVER -> t(
                                     lang,

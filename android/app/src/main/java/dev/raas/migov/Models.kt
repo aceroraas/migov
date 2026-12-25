@@ -22,7 +22,7 @@ object Roles {
         "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
         "payment.request", "payment.cancel", "transfer.request" -> setOf(MINOR)
         "payroll.issue", "payment.bank", "payment.settle",
-        "payment.method.save", "payment.method.delete",
+        "payment.method.save", "payment.method.delete", "payment.method.seed",
         "transfer.execute", "transfer.reject",
         "rate.set", "cash.move", "month.close", "minor.settle" -> setOf(BANK)
         "app.update.approve", "app.update.cancel" -> setOf(GOVERNMENT)
@@ -38,7 +38,7 @@ object Roles {
     // plus device settings. No fines, members, payments, ledger or government modules.
     fun modulesFor(role: String): List<String> = when (role) {
         GOVERNMENT -> listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
-        BANK -> listOf("home", "bank", "jobs", "transfers", "settings")
+        BANK -> listOf("home", "bank", "jobs", "payments", "transfers", "settings")
         OBSERVER -> listOf("home", "members", "ledger", "settings")
         MINOR -> listOf("home", "jobs", "fines", "payments", "transfers", "settings")
         else -> listOf("home", "settings")
@@ -255,13 +255,28 @@ data class PaymentMethod(
 
 fun defaultPixFields(): List<PaymentField> = listOf(
     PaymentField("pix_code", "Código Pix (copia e cola)", PaymentFieldType.TEXT, false),
-    PaymentField("pix_qr", "Foto del QR Pix", PaymentFieldType.PHOTO, false),
-    PaymentField("pix_holder", "Titular o banco", PaymentFieldType.TEXT, false)
+    PaymentField("pix_qr", "Foto del QR Pix", PaymentFieldType.PHOTO, false)
 )
 
-/** Default Pix method: accepts either the Pix copy-paste code or a QR photo (at least one). */
+fun defaultPagoMovilFields(): List<PaymentField> = listOf(
+    PaymentField("pm_banco", "Código del banco", PaymentFieldType.TEXT, true),
+    PaymentField("pm_cedula", "Cédula", PaymentFieldType.TEXT, true),
+    PaymentField("pm_telefono", "Número de teléfono", PaymentFieldType.TEXT, true),
+    PaymentField("monto", "Monto en real", PaymentFieldType.NUMBER, true)
+)
+
+fun defaultTransferFields(): List<PaymentField> = listOf(
+    PaymentField("tb_cuenta", "Número de cuenta", PaymentFieldType.TEXT, true),
+    PaymentField("tb_tipo", "Tipo de cuenta", PaymentFieldType.TEXT, true),
+    PaymentField("tb_banco", "Banco", PaymentFieldType.TEXT, true),
+    PaymentField("monto", "Monto en real", PaymentFieldType.NUMBER, true)
+)
+
+/** Built-in methods: Pix (code or QR photo), Pago Móvil and bank transfer (real amount by rate). */
 fun defaultPaymentMethods(): List<PaymentMethod> = listOf(
-    PaymentMethod("Pix", active = true, fields = defaultPixFields(), requireAnyField = true)
+    PaymentMethod("Pix", active = true, fields = defaultPixFields(), requireAnyField = true),
+    PaymentMethod("Pago Móvil", active = true, fields = defaultPagoMovilFields(), requireAnyField = true),
+    PaymentMethod("Transferencia bancaria", active = true, fields = defaultTransferFields(), requireAnyField = true)
 )
 
 fun PaymentMethod.formFields(): List<PaymentField> =

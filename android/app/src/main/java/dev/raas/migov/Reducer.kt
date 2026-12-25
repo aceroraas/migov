@@ -103,6 +103,40 @@ object Reducer {
         return base.plusDays(delta.toLong())
     }
 
+    /**
+     * Dates (yyyy-MM-dd) for a weekly repeated job published at [fromMillis]: every selected
+     * weekday from that date through the end of that month in the country's timezone.
+     */
+    fun recurringDates(fromMillis: Long, repeatDays: List<Int>, timezone: String): List<String> {
+        val days = repeatDays.filter { it in 1..7 }.distinct().sorted()
+        if (days.isEmpty()) return emptyList()
+        val zone = zoneOf(timezone)
+        val baseDate = Instant.ofEpochMilli(fromMillis).atZone(zone).toLocalDate()
+        val lastDate = baseDate.withDayOfMonth(baseDate.lengthOfMonth())
+        val out = mutableListOf<String>()
+        var d = baseDate
+        while (!d.isAfter(lastDate)) {
+            if (d.dayOfWeek.value in days) out += d.toString()
+            d = d.plusDays(1)
+        }
+        return out
+    }
+
+    /** True when [atMillis] falls in the same Monday-Sunday week as [nowMillis] in [timezone]. */
+    fun isDateInCurrentWeek(atMillis: Long, nowMillis: Long, timezone: String): Boolean {
+        if (atMillis <= 0) return true
+        val zone = zoneOf(timezone)
+        val date = Instant.ofEpochMilli(atMillis).atZone(zone).toLocalDate()
+        val today = Instant.ofEpochMilli(nowMillis).atZone(zone).toLocalDate()
+        val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        val sunday = monday.plusDays(6)
+        return !date.isBefore(monday) && !date.isAfter(sunday)
+    }
+
+    /** Minors see non-recurring ("direct") jobs plus recurring occurrences of the current week only. */
+    fun minorCanSeeJob(job: Job, nowMillis: Long, timezone: String): Boolean =
+        job.repeatDays.isEmpty() || isDateInCurrentWeek(job.deadlineAt, nowMillis, timezone)
+
     /** Ledger entries that belong to a minor: own actions, their jobs, fines, payments and transfers only. */
     fun minorMovements(state: CountryState, minorId: String): List<LedgerEntry> {
         val jobIds = state.jobs.filter { it.assigneeId == minorId || it.instances.any { i -> i.minorId == minorId } }.map { it.id }.toSet()
@@ -754,9 +788,9 @@ object Reducer {
         val occurrences: List<Pair<String, Long>> = if (repeatDays.isEmpty()) {
             listOf("" to deadlineAt)
         } else {
-            repeatDays.map { day ->
-                val date = nextDateForDay(baseDate, day)
-                date.toString() to date.atTime(23, 59, 59).atZone(zone).toInstant().toEpochMilli()
+            recurringDates(e.createdAt, repeatDays, s.timezone).map { dateLabel ->
+                val date = LocalDate.parse(dateLabel)
+                dateLabel to date.atTime(23, 59, 59).atZone(zone).toInstant().toEpochMilli()
             }
         }
         val perCommit = if (open) base * plazas.toLong() else base

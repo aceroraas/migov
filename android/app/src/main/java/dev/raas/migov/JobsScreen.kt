@@ -138,8 +138,10 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
             }
             item {
                 if (isMinor) {
+                    val nowMs = System.currentTimeMillis()
                     val availableJobs = jobs.filter { job ->
-                        job.active && !job.cancelled && (
+                        job.active && !job.cancelled && !isJobCompleted(job, nowMs) &&
+                            Reducer.minorCanSeeJob(job, nowMs, st.timezone) && (
                             (job.open && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas) ||
                                 (!job.open && job.assigneeId == myId && job.instances.none { it.status != InstanceStatus.REJECTED })
                         )
@@ -333,7 +335,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                     )
                 }
                 if (repeatWeekly) {
-                    Text(t(lang, "Días en que se repite (se crea una fecha automática para cada día desde hoy)", "Dias em que se repete (cria uma data automática para cada dia desde hoje)"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(t(lang, "Días en que se repite (se crea una fecha automática para cada día desde hoy hasta fin de mes)", "Dias em que se repete (cria uma data automática para cada dia de hoje até fim do mês)"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         (1..7).forEach { day ->
                             FilterChip(
@@ -349,6 +351,25 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                 }
                 Spacer(Modifier.height(6.dp))
                 Field(t(lang, "Veces que un menor puede hacerlo", "Vezes que um menor pode fazer"), maxPerMinorText, { maxPerMinorText = it.filter { c -> c.isDigit() }; localError = null }, numeric = true)
+                if (repeatWeekly) {
+                    val previewDates = if (repeatDays.isNotEmpty()) Reducer.recurringDates(System.currentTimeMillis(), repeatDays.toList(), st.timezone) else emptyList()
+                    val previewBase = parseAmountCents(baseText) ?: 0L
+                    val previewPlazas = if (open) (plazasText.toIntOrNull() ?: 0) else 1
+                    val previewTotal = previewBase * (if (open) previewPlazas else 1).toLong() * previewDates.size.toLong()
+                    Spacer(Modifier.height(6.dp))
+                    SectionCard(title = t(lang, "Vista previa hasta fin de mes", "Prévia até fim do mês")) {
+                        InfoRow(t(lang, "Trabajos a publicar (mismo pago)", "Trabalhos a publicar (mesmo pagamento)"), previewDates.size.toString(), emphasize = true)
+                        InfoRow(t(lang, "Presupuesto que consume", "Orçamento que consome"), fmtMoney(previewTotal, st.currency), emphasize = true)
+                        InfoRow(t(lang, "Disponible después", "Disponível depois"), fmtMoney(st.budgetAvailableCents - previewTotal, st.currency))
+                        if (previewDates.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(t(lang, "Fechas de cada trabajo:", "Datas de cada trabalho:"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            previewDates.forEach { date ->
+                                Text("• $date", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
                 if (localError != null) ErrorLine(localError!!)
                 Spacer(Modifier.height(8.dp))
                 PrimaryButton(
@@ -442,7 +463,10 @@ private fun JobsListScreen(
     val now = System.currentTimeMillis()
     val completedJob = { job: Job -> isJobCompleted(job, now) }
     val minorCanSeeJob = { job: Job ->
-        !isMinor || job.open || job.assigneeId == myId || job.instances.any { it.minorId == myId }
+        !isMinor || (
+            Reducer.minorCanSeeJob(job, now, st.timezone) &&
+                (job.open || job.assigneeId == myId || job.instances.any { it.minorId == myId })
+            )
     }
     val visibleJobs = st.jobs.reversed().filter { job ->
         val byFilter = when (filter) {

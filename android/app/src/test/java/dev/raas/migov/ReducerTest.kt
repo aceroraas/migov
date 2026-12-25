@@ -1331,17 +1331,26 @@ class ReducerTest {
             "maxPerMinor" to 1
         ), t0))
         val occurrences = st.jobs.filter { it.seriesId == "weekly" }
-        assertEquals(listOf("weekly-2026-02-11", "weekly-2026-02-13"), occurrences.map { it.id })
-        assertEquals(2000L, st.budgetCommittedCents)
-        assertEquals(98_000L, st.budgetAvailableCents)
+        // From Tuesday 2026-02-10 to the end of February: Wednesdays 11/18/25 and Fridays 13/20/27.
+        assertEquals(
+            listOf("weekly-2026-02-11", "weekly-2026-02-13", "weekly-2026-02-18", "weekly-2026-02-20", "weekly-2026-02-25", "weekly-2026-02-27"),
+            occurrences.map { it.id }
+        )
+        assertEquals(6000L, st.budgetCommittedCents)
+        assertEquals(94_000L, st.budgetAvailableCents)
         assertEquals(1, occurrences.first().maxPerMinor)
         assertEquals(listOf(3, 5), occurrences.first().repeatDays)
+        // Minor sees this week's occurrences (11 and 13) but not next week's (18+); direct jobs always visible.
+        val friThisWeek = occurrences.first { it.id == "weekly-2026-02-13" }
+        val nextWeek = occurrences.first { it.id == "weekly-2026-02-18" }
+        assertTrue(Reducer.minorCanSeeJob(friThisWeek, t0, "UTC"))
+        assertFalse(Reducer.minorCanSeeJob(nextWeek, t0, "UTC"))
+        assertTrue(Reducer.minorCanSeeJob(friThisWeek.copy(repeatDays = emptyList()), t0, "UTC"))
         val wed = occurrences.first { it.id == "weekly-2026-02-11" }
         st = apply(st, ev("acc-wed", "job.accept", m1, jsonObj("jobId" to wed.id), t0 + 100))
         assertEquals(1, st.jobs.first { it.id == wed.id }.instances.size)
         // Same minor already did one occurrence of the series; maxPerMinor=1 blocks the next one.
-        val fri = occurrences.first { it.id == "weekly-2026-02-13" }
-        fail(st, ev("acc-fri", "job.accept", m1, jsonObj("jobId" to fri.id), t0 + 200), "max_instances_reached")
+        fail(st, ev("acc-fri", "job.accept", m1, jsonObj("jobId" to friThisWeek.id), t0 + 200), "max_instances_reached")
     }
 
     // ---------- budget plan, cash tracker, month close order ----------

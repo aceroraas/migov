@@ -1,5 +1,6 @@
 package dev.raas.migov
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -17,7 +18,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -33,10 +42,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+
+private enum class SettingsSection(val id: String, val icon: ImageVector) {
+    LANGUAGE("language", Icons.Default.Language),
+    DEVICE("device", Icons.Default.PhoneAndroid),
+    APPROVAL("approval", Icons.Default.Security),
+    SYNC("sync", Icons.Default.Sync),
+    GUIDES("guides", Icons.Default.MenuBook),
+    BACKUP("backup", Icons.Default.Backup),
+    CONNECTION("connection", Icons.Default.Wifi),
+    DANGER("danger", Icons.Default.DeleteForever)
+}
 
 @Composable
 fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
@@ -44,49 +65,252 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
     val id = ui.identity
     val meRole = st?.members?.firstOrNull { it.deviceId == id?.deviceId && it.active }?.role ?: Roles.OBSERVER
     if (!Roles.canSeeModule(meRole, "settings")) return
+
+    var sectionId by remember { mutableStateOf<String?>(null) }
+    val section = SettingsSection.values().firstOrNull { it.id == sectionId }
+    BackHandler(enabled = section != null) { sectionId = null }
+
+    if (section == null) {
+        SettingsHub(
+            ui = ui,
+            lang = lang,
+            role = meRole,
+            onOpen = { sectionId = it.id }
+        )
+        return
+    }
+
+    val onBack = { sectionId = null }
+    when (section) {
+        SettingsSection.LANGUAGE -> SettingsLanguageScreen(lang, repo, onBack)
+        SettingsSection.DEVICE -> SettingsDeviceScreen(ui, lang, role = meRole, onBack = onBack)
+        SettingsSection.APPROVAL -> SettingsApprovalScreen(ui, repo, lang, onBack)
+        SettingsSection.SYNC -> SettingsSyncScreen(ui, repo, lang, role = meRole, onBack = onBack)
+        SettingsSection.GUIDES -> SettingsGuidesScreen(repo, lang, onBack)
+        SettingsSection.BACKUP -> SettingsBackupScreen(repo, lang, onBack)
+        SettingsSection.CONNECTION -> SettingsConnectionScreen(ui, repo, lang, onBack)
+        SettingsSection.DANGER -> SettingsDangerScreen(repo, lang, onBack)
+    }
+}
+
+@Composable
+private fun SettingsMenuLabel(lang: String, text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 10.dp, bottom = 2.dp, start = 4.dp)
+    )
+}
+
+@Composable
+private fun SettingsHub(
+    ui: UiState,
+    lang: String,
+    role: String,
+    onOpen: (SettingsSection) -> Unit
+) {
+    val st = ui.state
+    val id = ui.identity
     val bankMember = st?.members?.firstOrNull { it.role == Roles.BANK && it.active }
-    val scope = rememberCoroutineScope()
+    val relayLabel = when (ui.relayStatus) {
+        RelayStatus.ONLINE -> t(lang, "En línea", "Online")
+        RelayStatus.OFFLINE -> t(lang, "Servidor caído", "Servidor fora do ar")
+        RelayStatus.UNKNOWN -> t(lang, "Comprobando…", "Verificando…")
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        item {
+            ModuleHeader(
+                Icons.Default.Settings,
+                t(lang, "Ajustes", "Ajustes"),
+                t(lang, "Tu perfil, seguridad, datos y conexión.", "Seu perfil, segurança, dados e conexão.")
+            )
+        }
+        item {
+            SectionCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(id?.name ?: "?", size = 48.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            id?.name ?: "—",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            listOfNotNull(
+                                st?.name,
+                                roleName(lang, role),
+                                if (Roles.isReadOnly(role)) t(lang, "solo lectura", "somente leitura") else null
+                            ).joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    StatusPill(
+                        relayLabel,
+                        if (ui.relayStatus == RelayStatus.ONLINE) Tone.SUCCESS else if (ui.relayStatus == RelayStatus.OFFLINE) Tone.DANGER else Tone.NEUTRAL
+                    )
+                }
+            }
+        }
 
-    var relayText by remember(ui.data.relayUrl) { mutableStateOf(ui.data.relayUrl) }
-    var password by remember { mutableStateOf("") }
-    var localError by remember { mutableStateOf<String?>(null) }
-    var confirmReset by remember { mutableStateOf(false) }
+        item { SettingsMenuLabel(lang, t(lang, "Cuenta y seguridad", "Conta e segurança")) }
+        item {
+            ActionRow(
+                icon = SettingsSection.DEVICE.icon,
+                title = t(lang, "Este dispositivo", "Este aparelho"),
+                subtitle = roleName(lang, role) + " · " + t(lang, "rol, permisos y recuperación", "papel, permissões e recuperação"),
+                onClick = { onOpen(SettingsSection.DEVICE) }
+            )
+        }
+        item {
+            ActionRow(
+                icon = SettingsSection.APPROVAL.icon,
+                title = t(lang, "Aprobación de cambios", "Aprovação de mudanças"),
+                subtitle = approvalModeSummary(lang, ui.data.approvalMode),
+                onClick = { onOpen(SettingsSection.APPROVAL) }
+            )
+        }
+        if (role == Roles.GOVERNMENT && st != null) {
+            item {
+                ActionRow(
+                    icon = SettingsSection.SYNC.icon,
+                    title = t(lang, "Sincronizar datos", "Sincronizar dados"),
+                    subtitle = if (ui.data.pendingSyncPeerId.isNotBlank()) {
+                        t(lang, "Esperando respuesta del Banco…", "Aguardando resposta do Banco…")
+                    } else if (bankMember == null) {
+                        t(lang, "Sin miembro Banco activo", "Sem membro Banco ativo")
+                    } else {
+                        t(lang, "Pedir al Banco su estado actual firmado", "Pedir ao Banco seu estado atual assinado")
+                    },
+                    onClick = { onOpen(SettingsSection.SYNC) },
+                    enabled = bankMember != null || ui.data.pendingSyncPeerId.isNotBlank()
+                )
+            }
+        }
 
-    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri != null) {
-            val pw = password
-            scope.launch { repo.exportBackup(uri, pw) }
+        item { SettingsMenuLabel(lang, t(lang, "Preferencias y datos", "Preferências e dados")) }
+        item {
+            ActionRow(
+                icon = SettingsSection.LANGUAGE.icon,
+                title = t(lang, "Idioma", "Idioma"),
+                subtitle = if (lang == "pt") "Português (BR)" else "Español",
+                onClick = { onOpen(SettingsSection.LANGUAGE) }
+            )
+        }
+        item {
+            ActionRow(
+                icon = SettingsSection.GUIDES.icon,
+                title = t(lang, "Guías", "Guias"),
+                subtitle = t(lang, "Volver a mostrar las guías de primera vez", "Mostrar novamente os guias de primeira vez"),
+                onClick = { onOpen(SettingsSection.GUIDES) }
+            )
+        }
+        item {
+            ActionRow(
+                icon = SettingsSection.BACKUP.icon,
+                title = t(lang, "Copia de seguridad", "Backup"),
+                subtitle = t(lang, "Exportar o restaurar un ZIP cifrado", "Exportar ou restaurar um ZIP criptografado"),
+                onClick = { onOpen(SettingsSection.BACKUP) }
+            )
+        }
+        item {
+            ActionRow(
+                icon = SettingsSection.CONNECTION.icon,
+                title = t(lang, "Conexión", "Conexão"),
+                subtitle = relayLabel + " · " + t(lang, "URL del relay", "URL do relay"),
+                onClick = { onOpen(SettingsSection.CONNECTION) },
+                tone = if (ui.relayStatus == RelayStatus.OFFLINE) Tone.DANGER else Tone.PRIMARY
+            )
+        }
+
+        item { SettingsMenuLabel(lang, t(lang, "Zona peligrosa", "Zona de perigo")) }
+        item {
+            ActionRow(
+                icon = SettingsSection.DANGER.icon,
+                title = t(lang, "Restablecer este dispositivo", "Redefinir este aparelho"),
+                subtitle = t(lang, "Borra datos, claves e identidad locales", "Apaga dados, chaves e identidade locais"),
+                onClick = { onOpen(SettingsSection.DANGER) },
+                tone = Tone.DANGER
+            )
+        }
+        item {
+            Text(
+                "MIGOV ${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp)
+            )
         }
     }
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val pw = password
-            scope.launch { repo.importBackup(uri, pw) }
-        }
-    }
+}
 
+private fun approvalModeSummary(lang: String, mode: String): String = when (mode) {
+    "PIN" -> t(lang, "Impacto + PIN en cada cambio", "Impacto + PIN em cada mudança")
+    "AUTO" -> t(lang, "Permitir automáticamente", "Permitir automaticamente")
+    else -> t(lang, "Confirmar con impacto", "Confirmar com impacto")
+}
+
+@Composable
+private fun SettingsLanguageScreen(lang: String, repo: Repository, onBack: () -> Unit) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
-            ModuleHeader(
-                Icons.Default.Settings,
-                t(lang, "Ajustes", "Ajustes"),
-                t(lang, "Idioma, copia de seguridad y conexión.", "Idioma, backup e conexão.")
+            SubScreenHeader(
+                Icons.Default.Language,
+                t(lang, "Idioma", "Idioma"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Español o portugués de Brasil.", "Espanhol ou português do Brasil.")
             )
         }
         item {
-            SectionCard(title = t(lang, "Idioma", "Idioma")) {
+            SectionCard(title = t(lang, "Idioma de la app", "Idioma do app")) {
+                Text(
+                    t(lang, "El cambio se aplica de inmediato en todas las pantallas de este dispositivo.", "A mudança vale na hora em todas as telas deste aparelho."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = lang == "es", onClick = { repo.setLanguage("es") }, label = { Text("Español") })
                     FilterChip(selected = lang == "pt", onClick = { repo.setLanguage("pt") }, label = { Text("Português (BR)") })
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsDeviceScreen(ui: UiState, lang: String, role: String, onBack: () -> Unit) {
+    val st = ui.state
+    val id = ui.identity
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Este dispositivo", "Este aparelho")) {
+            SubScreenHeader(
+                Icons.Default.PhoneAndroid,
+                t(lang, "Este dispositivo", "Este aparelho"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Identidad local y permisos de tu rol.", "Identidade local e permissões do seu papel.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Perfil", "Perfil")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Avatar(id?.name ?: "?", size = 44.dp)
                     Spacer(Modifier.width(12.dp))
@@ -101,7 +325,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                         }
                     }
                 }
-                Spacer(Modifier.padding(top = 4.dp))
+                Spacer(Modifier.height(6.dp))
                 InfoRow(t(lang, "País", "País"), st?.name ?: "—")
                 InfoRow(
                     t(lang, "Rol", "Papel"),
@@ -110,6 +334,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 if (st != null) {
                     val me = st.members.firstOrNull { it.deviceId == id?.deviceId }
                     if (me != null) {
+                        Spacer(Modifier.height(4.dp))
                         Text(
                             when (me.role) {
                                 Roles.GOVERNMENT -> t(
@@ -134,12 +359,14 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 4.dp)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
+            }
+        }
+        item {
+            SectionCard(title = t(lang, "Recuperar acceso", "Recuperar acesso")) {
                 NoticeTip(
                     t(
                         lang,
@@ -147,8 +374,8 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                         "Se perder o acesso deste membro (ou trocar de aparelho), peça a Governo um código de recuperação (24 h, uso único) e escaneie em Acessar → Recuperar conta. Os dados baixam sozinhos; você mantém papel, saldos e histórico e o aparelho anterior fica fora."
                     )
                 )
-                if (st != null && id?.role == Roles.GOVERNMENT) {
-                    Spacer(Modifier.height(4.dp))
+                if (st != null && role == Roles.GOVERNMENT) {
+                    Spacer(Modifier.height(6.dp))
                     NoticeTip(
                         t(
                             lang,
@@ -159,8 +386,27 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsApprovalScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Aprobación de cambios", "Aprovação de mudanças")) {
+            SubScreenHeader(
+                Icons.Default.Security,
+                t(lang, "Aprobación de cambios", "Aprovação de mudanças"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Cómo confirmas las acciones en este dispositivo.", "Como você confirma as ações neste aparelho.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Política local", "Política local")) {
                 Text(
                     t(
                         lang,
@@ -175,17 +421,17 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                     Triple(
                         "CONFIRM",
                         t(lang, "Confirmar con impacto", "Confirmar com impacto"),
-                        t(lang, "Muestra el impacto y pides con un toque. Recomendado para uso normal.", "Mostra o impacto e confirma com um toque. Recomendado para uso normal.")
+                        t(lang, "Muestra el impacto y confirmas con un toque. Recomendado para uso normal.", "Mostra o impacto e confirma com um toque. Recomendado para uso normal.")
                     ),
                     Triple(
                         "PIN",
                         t(lang, "Impacto + PIN aprobatorio", "Impacto + PIN de aprovação"),
-                        t(lang, "Además de revisar el impacto, pide tu PIN local. Útil si compartes el teléfono o quieres doble control.", "Além de revisar o impacto, pede seu PIN local. Útil se você compartilha o aparelho ou quer duplo controle.")
+                        t(lang, "Además de revisar el impacto, pide tu PIN local en cada cambio.", "Além de revisar o impacto, pede seu PIN local em cada mudança.")
                     ),
                     Triple(
                         "AUTO",
                         t(lang, "Permitir automáticamente", "Permitir automaticamente"),
-                        t(lang, "Aplica el cambio sin preguntar (modo 'permitir'). Cada acción igual queda firmada en el Historial.", "Aplica a mudança sem perguntar (modo 'permitir'). Cada ação continua assinada no Histórico.")
+                        t(lang, "Aplica los cambios de bajo impacto sin preguntar. Las acciones importantes igual piden PIN.", "Aplica mudanças de baixo impacto sem perguntar. As ações importantes continuam pedindo PIN.")
                     )
                 ).forEach { (mode, title, desc) ->
                     val active = ui.data.approvalMode == mode
@@ -220,38 +466,53 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                         }
                     }
                 }
-                Text(
-                    t(
-                        lang,
-                        "Es una política local de este dispositivo (no viaja a los demás). Con 2 Gobiernos, los cambios sensibles muestran un aviso de revisión del otro miembro; el MVP registra tu firma y la doble firma automática llegará después.",
-                        "É uma política local deste aparelho (não viaja aos demais). Com 2 Governos, mudanças sensíveis mostram um aviso de revisão do outro membro; o MVP registra sua assinatura e a dupla assinatura automática vem depois."
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
             }
         }
         item {
-            SectionCard(title = t(lang, "Guías", "Guias")) {
+            SectionCard(title = t(lang, "PIN obligatorio", "PIN obrigatório")) {
+                NoticeTip(
+                    t(
+                        lang,
+                        "Las acciones importantes siempre piden tu PIN aunque elijas 'Permitir': publicar trabajos, aprobar/validar/pagar pagos, aprobar el presupuesto, mover caja, cambiar tasa o roles, recuperar miembros, liquidar cuentas y crear invitaciones o códigos de recuperación.",
+                        "As ações importantes sempre pedem seu PIN mesmo que você escolha 'Permitir': publicar trabalhos, aprovar/validar/pagar pagamentos, aprovar o orçamento, movimentar caixa, mudar taxa ou papéis, recuperar membros, liquidar contas e criar convites ou códigos de recuperação."
+                    )
+                )
+                Spacer(Modifier.height(6.dp))
                 Text(
                     t(
                         lang,
-                        "Cada módulo tiene una guía de primera vez y un botón de ayuda (?) en la cabecera. Puedes volver a mostrar todas las guías de primera vez.",
-                        "Cada módulo tem um guia de primeira vez e um botão de ajuda (?) no cabeçalho. Você pode mostrar novamente todos os guias de primeira vez."
+                        "Con 5 intentos fallidos el PIN se bloquea 60 s. Con 2 Gobiernos, los cambios sensibles muestran un aviso de revisión del otro miembro.",
+                        "Com 5 tentativas falhas o PIN fica bloqueado 60 s. Com 2 Governos, mudanças sensíveis mostram um aviso de revisão do outro membro."
                     ),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(6.dp))
-                OutlinedButton(onClick = { repo.resetGuides() }, modifier = Modifier.fillMaxWidth()) {
-                    Text(t(lang, "Ver guías de nuevo", "Ver guias novamente"))
-                }
             }
         }
-        if (meRole == Roles.GOVERNMENT && st != null) {
+    }
+}
+
+@Composable
+private fun SettingsSyncScreen(ui: UiState, repo: Repository, lang: String, role: String, onBack: () -> Unit) {
+    val st = ui.state
+    val bankMember = st?.members?.firstOrNull { it.role == Roles.BANK && it.active }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.Default.Sync,
+                t(lang, "Sincronizar datos", "Sincronizar dados"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Reparar un estado desfasado entre dispositivos.", "Reparar um estado defasado entre aparelhos.")
+            )
+        }
+        if (role == Roles.GOVERNMENT && st != null) {
             item {
-                SectionCard(title = t(lang, "Sincronizar datos", "Sincronizar dados")) {
+                SectionCard(title = t(lang, "Estado del país", "Estado do país")) {
                     Text(
                         t(
                             lang,
@@ -265,7 +526,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                         Spacer(Modifier.height(6.dp))
                         NoticeTip(t(lang, "Solicitud enviada al Banco; esperando respuesta…", "Solicitação enviada ao Banco; aguardando resposta…"))
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Button(
                         onClick = { repo.requestStateSyncFromBank() },
                         enabled = bankMember != null,
@@ -275,19 +536,117 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                     }
                     if (bankMember == null) {
                         Spacer(Modifier.height(4.dp))
-                        Text(t(lang, "No hay un miembro Banco activo.", "Não há um membro Banco ativo."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            t(lang, "No hay un miembro Banco activo.", "Não há um membro Banco ativo."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
         }
         item {
-            SectionCard(title = t(lang, "Copia de seguridad", "Backup")) {
+            SectionCard(title = t(lang, "Sincronización automática", "Sincronização automática")) {
+                NoticeTip(
+                    t(
+                        lang,
+                        "MIGOV sincroniza solo en segundo plano (servicio en primer plano + respaldo periódico) aunque la app esté cerrada o bloqueada por PIN. Si el servidor no responde, los cambios quedan pendientes y se reenvían al volver.",
+                        "O MIGOV sincroniza sozinho em segundo plano (serviço em primeiro plano + reserva periódica) mesmo com o app fechado ou bloqueado por PIN. Se o servidor não responder, as mudanças ficam pendentes e são reenviadas ao voltar."
+                    )
+                )
+                Spacer(Modifier.height(6.dp))
+                InfoRow(t(lang, "Cambios pendientes de enviar", "Mudanças pendentes de envio"), ui.pendingOutboxCount.toString())
+            }
+        }
+        if (role != Roles.GOVERNMENT) {
+            item {
+                NoticeTip(
+                    t(
+                        lang,
+                        "Solo Gobierno puede pedir la reparación del estado del país al Banco.",
+                        "Só o Governo pode pedir a reparação do estado do país ao Banco."
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGuidesScreen(repo: Repository, lang: String, onBack: () -> Unit) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.Default.MenuBook,
+                t(lang, "Guías", "Guias"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Ayuda de primera vez por módulo.", "Ajuda de primeira vez por módulo.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Guías de primera vez", "Guias de primeira vez")) {
+                Text(
+                    t(
+                        lang,
+                        "Cada módulo tiene una guía de primera vez y un botón de ayuda (?) en la cabecera. Puedes volver a mostrar todas las guías de primera vez.",
+                        "Cada módulo tem um guia de primeira vez e um botão de ajuda (?) no cabeçalho. Você pode mostrar novamente todos os guias de primeira vez."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = { repo.resetGuides() }, modifier = Modifier.fillMaxWidth()) {
+                    Text(t(lang, "Ver guías de nuevo", "Ver guias novamente"))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsBackupScreen(repo: Repository, lang: String, onBack: () -> Unit) {
+    var password by remember { mutableStateOf("") }
+    var localError by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            val pw = password
+            scope.launch { repo.exportBackup(uri, pw) }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val pw = password
+            scope.launch { repo.importBackup(uri, pw) }
+        }
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.Default.Backup,
+                t(lang, "Copia de seguridad", "Backup"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "ZIP cifrado con tu contraseña.", "ZIP criptografado com sua senha.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Exportar o restaurar", "Exportar ou restaurar")) {
                 Text(
                     t(lang, "Opcional. ZIP cifrado con tu contraseña (mín. 4 caracteres).", "Opcional. ZIP criptografado com sua senha (mín. 4 caracteres)."),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.padding(top = 4.dp))
+                Spacer(Modifier.height(6.dp))
                 Field(t(lang, "Contraseña", "Senha"), password, { password = it })
                 ErrorLine(localError)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
@@ -302,6 +661,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                         else importLauncher.launch(arrayOf("*/*"))
                     }) { Text(t(lang, "Restaurar", "Restaurar")) }
                 }
+                Spacer(Modifier.height(6.dp))
                 Text(
                     t(lang, "Restaurar reemplaza los datos de este dispositivo.", "Restaurar substitui os dados deste aparelho."),
                     style = MaterialTheme.typography.labelSmall,
@@ -309,48 +669,94 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsConnectionScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    var relayText by remember(ui.data.relayUrl) { mutableStateOf(ui.data.relayUrl) }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Conexión", "Conexão")) {
+            SubScreenHeader(
+                Icons.Default.Wifi,
+                t(lang, "Conexión", "Conexão"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Estado del relay y dirección configurada.", "Estado do relay e endereço configurado.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Relay", "Relay")) {
                 InfoRow(t(lang, "Estado", "Estado"), when (ui.relayStatus) {
                     RelayStatus.ONLINE -> t(lang, "En línea", "Online")
                     RelayStatus.OFFLINE -> t(lang, "Caído / sin respuesta", "Fora do ar / sem resposta")
                     RelayStatus.UNKNOWN -> t(lang, "Comprobando…", "Verificando…")
                 })
+                InfoRow(t(lang, "Cambios pendientes", "Mudanças pendentes"), ui.pendingOutboxCount.toString())
+                Spacer(Modifier.height(4.dp))
                 Field(t(lang, "URL del relay", "URL do relay"), relayText, { relayText = it })
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = {
-                        localError = null
-                        repo.setRelayUrl(relayText)
-                    }) { Text(t(lang, "Guardar", "Salvar")) }
+                    Button(onClick = { repo.setRelayUrl(relayText) }) { Text(t(lang, "Guardar", "Salvar")) }
                     OutlinedButton(onClick = { repo.refresh() }) { Text(t(lang, "Probar", "Testar")) }
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    t(lang, "Por defecto: https://migov.raasdev.xyz. En red local también se permite http://.", "Por padrão: https://migov.raasdev.xyz. Em rede local também é permitido http://."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun SettingsDangerScreen(repo: Repository, lang: String, onBack: () -> Unit) {
+    var confirmReset by remember { mutableStateOf(false) }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            Text(
-                "MIGOV ${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+            SubScreenHeader(
+                Icons.Default.DeleteForever,
+                t(lang, "Zona peligrosa", "Zona de perigo"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Acciones irreversibles en este dispositivo.", "Ações irreversíveis neste aparelho.")
             )
         }
         item {
-            SectionCard(title = t(lang, "Zona peligrosa", "Zona de perigo")) {
+            SectionCard(title = t(lang, "Restablecer este dispositivo", "Redefinir este aparelho")) {
+                NoticeTip(
+                    t(
+                        lang,
+                        "Se borrarán los datos, las claves y la identidad locales. Si tienes una copia ZIP podrás restaurarla; si no, tendrás que pedir una nueva invitación o recuperar tu cuenta.",
+                        "Os dados, as chaves e a identidade locais serão apagados. Se tiver um backup ZIP poderá restaurá-lo; se não, precisará pedir um novo convite ou recuperar sua conta."
+                    )
+                )
+                Spacer(Modifier.height(10.dp))
                 OutlinedButton(onClick = { confirmReset = true }, modifier = Modifier.fillMaxWidth()) {
                     Text(t(lang, "Restablecer este dispositivo", "Redefinir este aparelho"))
                 }
             }
         }
     }
-
     if (confirmReset) {
         ConfirmDialog(
             title = t(lang, "¿Restablecer este dispositivo?", "Redefinir este aparelho?"),
             message = t(lang, "Se borrarán los datos, las claves y la identidad locales. Si tienes una copia ZIP podrás restaurarla; si no, tendrás que pedir una nueva invitación.", "Os dados, as chaves e a identidade locais serão apagados. Se tiver um backup ZIP poderá restaurá-lo; se não, precisará pedir um novo convite."),
             lang = lang,
             onDismiss = { confirmReset = false },
-            onConfirm = { repo.resetDevice() }
+            onConfirm = {
+                confirmReset = false
+                repo.resetDevice()
+            }
         )
     }
 }

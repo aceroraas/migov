@@ -31,6 +31,20 @@ class UiLogicTest {
         assertTrue(until5 > now + 10)
     }
 
+    @Test fun importantActionsAlwaysRequirePinEvenInAutoMode() {
+        listOf(
+            "job.publish", "payment.gov", "payment.bank", "payment.settle",
+            "budget.approve", "cash.move", "minor.settle", "rate.set", "member.role.set", "member.recover"
+        ).forEach { type ->
+            assertTrue("$type must require PIN in AUTO", Repository.requiresPinFor(type, "AUTO"))
+            assertTrue("$type must require PIN in CONFIRM", Repository.requiresPinFor(type, "CONFIRM"))
+        }
+        // Normal low-impact actions follow the local policy.
+        assertTrue(!Repository.requiresPinFor("job.accept", "AUTO"))
+        assertTrue(!Repository.requiresPinFor("job.complete", "CONFIRM"))
+        assertTrue(Repository.requiresPinFor("job.accept", "PIN"))
+    }
+
     @Test fun outOfOrderFundingErrorsAreRetriedNotDropped() {
         listOf("insufficient_cash", "insufficient_budget", "coverage_below_100", "insufficient_free", "budget_not_approved").forEach {
             assertTrue("$it must be retried", Repository.isTransientError(it))

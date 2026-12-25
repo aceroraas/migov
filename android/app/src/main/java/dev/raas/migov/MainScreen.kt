@@ -231,7 +231,7 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
         ApprovalHost(
             pending = pc,
             lang = lang,
-            pinRequired = ui.data.approvalMode == "PIN",
+            pinRequired = pc.pinRequired,
             pinErrorCode = ui.flash?.takeIf { !ui.flashOk && (it == "wrong_pin" || it == "pin_locked") },
             onConfirm = { pin -> repo.confirmPendingChange(pin) },
             onCancel = { repo.cancelPendingChange() }

@@ -34,7 +34,8 @@ data class PendingChange(
     val payload: JsonObject,
     val title: String,
     val impacts: List<String>,
-    val confirmLabel: String = ""
+    val confirmLabel: String = "",
+    val pinRequired: Boolean = false
 )
 
 data class UiState(
@@ -279,11 +280,13 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
                 val me = localMemberLocked()
+                val pinRequired = requiresPinFor(type, data.approvalMode)
                 when {
                     data.state == null -> "not_joined"
                     me == null -> "forbidden_or_status"
                     me.role == Roles.OBSERVER -> "forbidden"
-                    data.approvalMode == "AUTO" -> {
+                    pinRequired && secrets?.pinHash.isNullOrBlank() -> "no_pin_set"
+                    !pinRequired && data.approvalMode == "AUTO" -> {
                         auto = true
                         sendLocked(type, payload)
                     }
@@ -294,7 +297,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                             payload = payload,
                             title = title,
                             impacts = impacts + listOfNotNull(notice),
-                            confirmLabel = confirmLabel
+                            confirmLabel = confirmLabel,
+                            pinRequired = pinRequired
                         )
                         publish()
                         null
@@ -316,18 +320,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
                 val pc = pendingChange ?: return@withLock "rejected"
-                if (data.approvalMode == "PIN") {
-                    val now = System.currentTimeMillis()
-                    if (data.pinLockedUntil > now) return@withLock "pin_locked"
-                    if (!pinMatches(pin.orEmpty(), secrets?.pinHash.orEmpty())) {
-                        val e = registerPinFailureLocked(now)
-                        persistLocked()
-                        publish()
-                        return@withLock e
-                    }
-                    if (data.pinFailedAttempts != 0 || data.pinLockedUntil != 0L) {
-                        data = data.copy(pinFailedAttempts = 0, pinLockedUntil = 0)
-                    }
+                if (pc.pinRequired) {
+                    verifyRequiredPinLocked(pin.orEmpty())?.let { return@withLock it }
                 }
                 pendingChange = null
                 val e = sendLocked(pc.type, pc.payload)
@@ -717,16 +711,40 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         }
     }
 
-    suspend fun createInvite(role: String): Invite? = mutex.withLock {
+    /** Verifies the local PIN for a sensitive action; handles lockout and persists counters. */
+    private fun verifyRequiredPinLocked(pin: String): String? {
+        val stored = secrets?.pinHash.orEmpty()
+        if (stored.isBlank()) return "no_pin_set"
+        val now = System.currentTimeMillis()
+        if (data.pinLockedUntil > now) return "pin_locked"
+        if (!pinMatches(pin, stored)) {
+            val e = registerPinFailureLocked(now)
+            persistLocked()
+            publish()
+            return e
+        }
+        if (data.pinFailedAttempts != 0 || data.pinLockedUntil != 0L) {
+            data = data.copy(pinFailedAttempts = 0, pinLockedUntil = 0)
+            persistLocked()
+        }
+        return null
+    }
+
+    /** Creates a 7-day single-use invitation; always requires the local approval PIN. */
+    suspend fun createInvite(role: String, pin: String): Pair<Invite?, String?> = mutex.withLock {
         ensureLoadedLockedOnly()
-        val id = data.identity ?: return@withLock null
-        val sec = secrets ?: return@withLock null
-        val st = data.state ?: return@withLock null
-        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@withLock null
-        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null
-        if (role !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) return@withLock null
-        if (me.role == Roles.BANK && role != Roles.OBSERVER && role != Roles.MINOR) return@withLock null
-        if (role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) return@withLock null
+        verifyRequiredPinLocked(pin)?.let { return@withLock null to it }
+        val id = data.identity ?: return@withLock null to "no_identity"
+        val sec = secrets ?: return@withLock null to "no_secrets"
+        val st = data.state ?: return@withLock null to "not_joined"
+        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active }
+            ?: return@withLock null to "forbidden_or_status"
+        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null to "forbidden_or_status"
+        if (role !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) return@withLock null to "invalid_role"
+        if (me.role == Roles.BANK && role != Roles.OBSERVER && role != Roles.MINOR) return@withLock null to "forbidden_or_status"
+        if (role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) {
+            return@withLock null to "too_many_government"
+        }
         val unsigned = Invite(
             inviteId = newInviteId(),
             countryId = st.countryId,
@@ -738,20 +756,23 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             role = role,
             expiresAt = System.currentTimeMillis() + 7L * 24 * 3600 * 1000
         )
-        signInvite(unsigned, Crypto.unb64(sec.sigSeedB64))
+        signInvite(unsigned, Crypto.unb64(sec.sigSeedB64)) to null
     }
 
     /** Creates a signed, single-use, 24 h recovery QR/code for an existing non-settled member. */
-    suspend fun createRecoveryGrant(memberId: String): RecoveryGrant? = mutex.withLock {
+    suspend fun createRecoveryGrant(memberId: String, pin: String): Pair<RecoveryGrant?, String?> = mutex.withLock {
         ensureLoadedLockedOnly()
-        val id = data.identity ?: return@withLock null
-        val sec = secrets ?: return@withLock null
-        val st = data.state ?: return@withLock null
-        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@withLock null
-        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null
-        val target = st.members.firstOrNull { it.deviceId == memberId && it.active && !it.settled } ?: return@withLock null
-        if (target.deviceId == me.deviceId) return@withLock null
-        if (me.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@withLock null
+        verifyRequiredPinLocked(pin)?.let { return@withLock null to it }
+        val id = data.identity ?: return@withLock null to "no_identity"
+        val sec = secrets ?: return@withLock null to "no_secrets"
+        val st = data.state ?: return@withLock null to "not_joined"
+        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active }
+            ?: return@withLock null to "forbidden_or_status"
+        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null to "forbidden_or_status"
+        val target = st.members.firstOrNull { it.deviceId == memberId && it.active && !it.settled }
+            ?: return@withLock null to "member_not_found"
+        if (target.deviceId == me.deviceId) return@withLock null to "forbidden_or_status"
+        if (me.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@withLock null to "forbidden_or_status"
         val unsigned = RecoveryGrant(
             grantId = newInviteId(),
             countryId = st.countryId,
@@ -765,7 +786,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             relayUrl = data.relayUrl,
             expiresAt = System.currentTimeMillis() + 24L * 3600 * 1000
         )
-        signRecoveryGrant(unsigned, Crypto.unb64(sec.sigSeedB64))
+        signRecoveryGrant(unsigned, Crypto.unb64(sec.sigSeedB64)) to null
     }
 
     /** Deterministically closes finished months (oldest first) without asking for approval. */
@@ -1688,6 +1709,18 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         /** Rejections that may resolve once a later event (relay serverSeq order) is applied. */
         fun isTransientError(code: String): Boolean =
             code == "not_bootstrapped" || code in TRANSIENT_REDUCER_ERRORS
+
+        /** High-impact actions that always ask for the local PIN, even with approvalMode=CONFIRM/AUTO. */
+        val ALWAYS_PIN_TYPES = setOf(
+            "job.publish",
+            "payment.gov", "payment.bank", "payment.settle",
+            "budget.approve", "cash.move",
+            "minor.settle",
+            "rate.set", "member.role.set", "member.recover"
+        )
+
+        fun requiresPinFor(type: String, approvalMode: String): Boolean =
+            type in ALWAYS_PIN_TYPES || approvalMode == "PIN"
 
         /** Pure PIN-attempt transition: 5th consecutive failure locks for 60 s and resets the counter. */
         fun nextPinFailure(failedAttempts: Int, now: Long): Pair<Int, Long> =

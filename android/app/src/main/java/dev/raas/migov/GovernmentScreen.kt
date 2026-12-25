@@ -1,5 +1,6 @@
 package dev.raas.migov
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,6 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Event
+import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Percent
+import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -22,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.buildJsonObject
@@ -50,35 +56,161 @@ private fun govGuide(lang: String): List<String> = listOf(
     )
 )
 
+private enum class GovSection(val id: String, val icon: ImageVector) {
+    BUDGET("budget", Icons.Default.AccountBalanceWallet),
+    RULES("rules", Icons.Default.Percent),
+    MAINTENANCE("maintenance", Icons.Default.People),
+    INFLATION("inflation", Icons.Default.TrendingUp),
+    CLOSE("close", Icons.Default.Event)
+}
+
 @Composable
 fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId && it.active }
     val role = me?.role ?: Roles.OBSERVER
     if (!Roles.canSeeModule(role, "gov")) return
+
     val now = System.currentTimeMillis()
     val currentMonth = Reducer.monthKey(now, st.timezone)
-    val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
+    val budgetApproved = st.approvedMonth == currentMonth
+    val plan = st.budgetPlans[currentMonth]
+    var sectionId by remember { mutableStateOf<String?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
+    val section = GovSection.values().firstOrNull { it.id == sectionId }
+    BackHandler(enabled = section != null) { sectionId = null }
+
+    if (section == null) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item {
+                ModuleHeader(
+                    Icons.Default.AccountBalanceWallet,
+                    t(lang, "Gobierno", "Governo"),
+                    t(lang, "Plan del mes, reglas e inflación.", "Plano do mês, regras e inflação."),
+                    onHelp = { showGuide = true }
+                )
+            }
+            item {
+                FirstTimeGuide(
+                    title = t(lang, "Presupuesto y cierre del mes, claro", "Orçamento e fechamento do mês, claro"),
+                    lines = govGuide(lang).take(3),
+                    lang = lang,
+                    seen = "gov" in ui.data.seenGuides,
+                    onSeen = { repo.markGuideSeen("gov") }
+                )
+            }
+            item {
+                SectionCard(title = t(lang, "Resumen de $currentMonth", "Resumo de $currentMonth")) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            t(lang, "Presupuesto disponible", "Orçamento disponível"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            fmtMoney(st.budgetAvailableCents, st.currency),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    InfoRow(t(lang, "Comprometido", "Comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (budgetApproved) t(lang, "Plan aprobado", "Plano aprovado") else t(lang, "Plan sin aprobar", "Plano não aprovado"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusPill(
+                            if (budgetApproved) t(lang, "Trabajos habilitados", "Trabalhos habilitados") else t(lang, "Pendiente", "Pendente"),
+                            if (budgetApproved) Tone.SUCCESS else Tone.WARNING
+                        )
+                    }
+                    if (plan != null && plan.availableAtApprovalCents <= 0L) {
+                        Spacer(Modifier.height(6.dp))
+                        NoticeTip(t(lang, "Hay un plan antiguo aprobado con valor 0; el Banco debe registrar caja y el plan debe aprobarse de nuevo.", "Há um plano antigo aprovado com valor 0; o Banco deve registrar caixa e o plano deve ser aprovado de novo."))
+                    }
+                }
+            }
+            item {
+                ActionRow(
+                    icon = GovSection.BUDGET.icon,
+                    title = t(lang, "Presupuesto del mes", "Orçamento do mês"),
+                    subtitle = if (budgetApproved) t(lang, "Plan aprobado · revisar o actualizar", "Plano aprovado · revisar ou atualizar") else t(lang, "Aprobar el plan de $currentMonth", "Aprovar o plano de $currentMonth"),
+                    onClick = { sectionId = GovSection.BUDGET.id },
+                    tone = if (budgetApproved) Tone.SUCCESS else Tone.WARNING
+                )
+            }
+            item {
+                ActionRow(
+                    icon = GovSection.RULES.icon,
+                    title = t(lang, "Impuesto y manutención", "Imposto e manutenção"),
+                    subtitle = t(lang, "Impuesto ${fmtPctBps(st.taxBps)} · manutención base ${fmtPctBps(st.maintenanceBps)}", "Imposto ${fmtPctBps(st.taxBps)} · manutenção base ${fmtPctBps(st.maintenanceBps)}"),
+                    onClick = { sectionId = GovSection.RULES.id }
+                )
+            }
+            item {
+                ActionRow(
+                    icon = GovSection.MAINTENANCE.icon,
+                    title = t(lang, "Ajustes de manutención", "Ajustes de manutenção"),
+                    subtitle = if (st.maintenanceAdjustments.isEmpty()) t(lang, "Sin ajustes individuales", "Sem ajustes individuais") else t(lang, "${st.maintenanceAdjustments.size} ajuste(s) individual(es)", "${st.maintenanceAdjustments.size} ajuste(s) individual(is)"),
+                    onClick = { sectionId = GovSection.MAINTENANCE.id }
+                )
+            }
+            item {
+                ActionRow(
+                    icon = GovSection.INFLATION.icon,
+                    title = t(lang, "Inflación", "Inflação"),
+                    subtitle = if (st.inflationBps > 0) t(lang, "Vigente ${fmtPctBps(st.inflationBps)}", "Vigente ${fmtPctBps(st.inflationBps)}") else t(lang, "Sin inflación activa", "Sem inflação ativa"),
+                    onClick = { sectionId = GovSection.INFLATION.id }
+                )
+            }
+            item {
+                ActionRow(
+                    icon = GovSection.CLOSE.icon,
+                    title = t(lang, "Cierre y retribución", "Fechamento e retribuição"),
+                    subtitle = (if (st.lastClosedMonth.isBlank()) t(lang, "Sin cierres aún", "Sem fechamentos ainda") else t(lang, "Último cierre: ${st.lastClosedMonth}", "Último fechamento: ${st.lastClosedMonth}")) +
+                        " · " + (if (st.goodCitizenEnabled) t(lang, "retribución activada", "retribuição ativada") else t(lang, "retribución desactivada", "retribuição desativada")),
+                    onClick = { sectionId = GovSection.CLOSE.id }
+                )
+            }
+        }
+    } else {
+        val onBack = { sectionId = null }
+        when (section) {
+            GovSection.BUDGET -> GovBudgetScreen(ui, repo, lang, onBack)
+            GovSection.RULES -> GovRulesScreen(ui, repo, lang, onBack)
+            GovSection.MAINTENANCE -> GovMaintenanceScreen(ui, repo, lang, onBack)
+            GovSection.INFLATION -> GovInflationScreen(ui, repo, lang, onBack)
+            GovSection.CLOSE -> GovCloseScreen(ui, repo, lang, onBack)
+        }
+    }
+
+    if (showGuide) {
+        GuideDialog(
+            title = t(lang, "Guía de Gobierno", "Guia do Governo"),
+            lines = govGuide(lang),
+            lang = lang,
+            onDismiss = { showGuide = false }
+        )
+    }
+}
+
+@Composable
+private fun GovBudgetScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    val now = System.currentTimeMillis()
+    val currentMonth = Reducer.monthKey(now, st.timezone)
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val budgetApproved = st.approvedMonth == currentMonth
     val canApprovePlan = st.cajaCents > 0L && st.budgetAvailableCents > 0L
     val plan = st.budgetPlans[currentMonth]
     val tracker = st.monthTrackers[currentMonth]
-    val readOnly = Roles.isReadOnly(Roles.GOVERNMENT)
-
-    var taxText by remember(st.taxBps) { mutableStateOf(bpsInput(st.taxBps)) }
-    var maintText by remember(st.maintenanceBps) { mutableStateOf(bpsInput(st.maintenanceBps)) }
-    var showRulesForm by remember { mutableStateOf(false) }
-    var adjustMinor by remember { mutableStateOf<String?>(null) }
-    var extraText by remember { mutableStateOf("0") }
-    var adjustReason by remember { mutableStateOf("") }
-    var showAdjustForm by remember { mutableStateOf(false) }
-    var inflText by remember(st.inflationBps) { mutableStateOf(bpsInput(st.inflationBps)) }
-    var inflReason by remember { mutableStateOf("") }
-    var reviewDays by remember { mutableStateOf("7") }
-    var showInflationForm by remember { mutableStateOf(false) }
-    var localError by remember { mutableStateOf<String?>(null) }
-    var showGuide by remember { mutableStateOf(false) }
 
     var showPlanForm by remember(currentMonth, budgetApproved) { mutableStateOf(!budgetApproved) }
     var projectedText by remember(currentMonth, plan?.approvedAt, showPlanForm) {
@@ -95,28 +227,16 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         item {
-            ModuleHeader(
-                Icons.Default.AccountBalanceWallet,
-                t(lang, "Gobierno", "Governo"),
-                t(lang, "Plan del mes, reglas e inflación.", "Plano do mês, regras e inflação."),
-                onHelp = { showGuide = true }
+            SubScreenHeader(
+                GovSection.BUDGET.icon,
+                t(lang, "Presupuesto de $currentMonth", "Orçamento de $currentMonth"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Plan del mes; aprobar no mueve dinero.", "Plano do mês; aprovar não move dinheiro.")
             )
         }
         item {
-            FirstTimeGuide(
-                title = t(lang, "Presupuesto y cierre del mes, claro", "Orçamento e fechamento do mês, claro"),
-                lines = govGuide(lang).take(3),
-                lang = lang,
-                seen = "gov" in ui.data.seenGuides,
-                onSeen = { repo.markGuideSeen("gov") }
-            )
-        }
-        if (localError != null) {
-            item { ErrorLine(localError) }
-        }
-
-        item {
-            SectionCard(title = t(lang, "Presupuesto de $currentMonth", "Orçamento de $currentMonth")) {
+            SectionCard {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         if (budgetApproved) t(lang, "Plan aprobado", "Plano aprovado") else t(lang, "Plan sin aprobar", "Plano não aprovado"),
@@ -140,61 +260,37 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                     t(lang, "Retiros reales este mes (Banco)", "Saídas reais este mês (Banco)"),
                     fmtMoney(tracker?.cashOutCents ?: 0L, t(lang, "real", "real"))
                 )
-
                 Spacer(Modifier.height(10.dp))
                 NoticeTip(
                     t(
                         lang,
-                        "¿Quién registra el presupuesto? Primero el Banco: cada ingreso real (caja IN) se convierte a ${st.currency} y entra al presupuesto disponible del mes en curso. Gobierno solo aprueba el plan del mes; aprobar NO mueve dinero ni crea saldo. Lo que no se gasta se queda en el mismo fondo y pasa automáticamente al mes siguiente (arrastre).",
-                        "Quem registra o orçamento? Primeiro o Banco: cada entrada real (caixa IN) é convertida para ${st.currency} e entra no orçamento disponível do mês atual. Governo só aprova o plano do mês; aprovar NÃO move dinheiro nem cria saldo. O que não for gasto fica no mesmo fundo e passa automaticamente para o mês seguinte (arraste)."
+                        "Primero el Banco registra el ingreso real (caja IN) y se convierte en presupuesto disponible. Gobierno solo aprueba el plan: no mueve dinero ni crea saldo. Lo no gastado arrastra automáticamente al mes siguiente.",
+                        "Primeiro o Banco registra a entrada real (caixa IN) e ela vira orçamento disponível. Governo só aprova o plano: não move dinheiro nem cria saldo. O que não for gasto passa automaticamente para o mês seguinte."
                     )
                 )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    t(
-                        lang,
-                        "Aprobar el plan habilita publicar trabajos y nuevos compromisos este mes. No bloquea pagos ya comprometidos de meses anteriores.",
-                        "Aprovar o plano habilita publicar trabalhos e novos compromissos neste mês. Não bloqueia pagamentos já comprometidos de meses anteriores."
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
+            }
+        }
+        item {
+            SectionCard(title = t(lang, "Plan del mes", "Plano do mês")) {
                 if (plan != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(
-                                t(lang, "Plan aprobado de $currentMonth", "Plano aprovado de $currentMonth"),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            InfoRow(t(lang, "Aprobó", "Aprovou"), nameOf(plan.approvedBy) + " · " + fmtTime(plan.approvedAt))
-                            InfoRow(t(lang, "Disponible al aprobar", "Disponível ao aprovar"), fmtMoney(plan.availableAtApprovalCents, st.currency))
-                            InfoRow(t(lang, "Comprometido al aprobar", "Comprometido ao aprovar"), fmtMoney(plan.committedAtApprovalCents, st.currency))
-                            InfoRow(t(lang, "Ingresos previstos", "Entradas previstas"), fmtMoney(plan.projectedIncomeCents, st.currency))
-                            if (plan.note.isNotBlank()) InfoRow(t(lang, "Nota", "Nota"), plan.note)
-                        }
-                    }
+                    InfoRow(t(lang, "Aprobó", "Aprovou"), nameOf(plan.approvedBy) + " · " + fmtTime(plan.approvedAt))
+                    InfoRow(t(lang, "Disponible al aprobar", "Disponível ao aprovar"), fmtMoney(plan.availableAtApprovalCents, st.currency))
+                    InfoRow(t(lang, "Comprometido al aprobar", "Comprometido ao aprovar"), fmtMoney(plan.committedAtApprovalCents, st.currency))
+                    InfoRow(t(lang, "Ingresos previstos", "Entradas previstas"), fmtMoney(plan.projectedIncomeCents, st.currency))
+                    if (plan.note.isNotBlank()) InfoRow(t(lang, "Nota", "Nota"), plan.note)
+                    Spacer(Modifier.height(6.dp))
                 }
-
-                if (showPlanForm) {
-                    Spacer(Modifier.height(10.dp))
-                    if (!canApprovePlan) {
-                        NoticeTip(
-                            t(
-                                lang,
-                                "No se puede aprobar el plan todavía: la caja real está en ${fmtMoney(st.cajaCents, st.currency)} y el presupuesto disponible en ${fmtMoney(st.budgetAvailableCents, st.currency)}. Primero el Banco debe registrar un ingreso real (caja IN); después Gobierno aprueba el plan.",
-                                "Não se pode aprovar o plano ainda: o caixa real está em ${fmtMoney(st.cajaCents, st.currency)} e o orçamento disponível em ${fmtMoney(st.budgetAvailableCents, st.currency)}. Primeiro o Banco deve registrar uma entrada real (caixa IN); depois o Governo aprova o plano."
-                            )
+                if (!canApprovePlan) {
+                    NoticeTip(
+                        t(
+                            lang,
+                            "No se puede aprobar el plan todavía: caja real ${fmtMoney(st.cajaCents, st.currency)} y presupuesto disponible ${fmtMoney(st.budgetAvailableCents, st.currency)}. El Banco debe registrar primero un ingreso real (caja IN).",
+                            "Não se pode aprovar o plano ainda: caixa real ${fmtMoney(st.cajaCents, st.currency)} e orçamento disponível ${fmtMoney(st.budgetAvailableCents, st.currency)}. O Banco deve registrar primeiro uma entrada real (caixa IN)."
                         )
-                        Spacer(Modifier.height(8.dp))
-                    }
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (showPlanForm) {
                     Field(
                         t(lang, "Ingresos previstos del mes (${st.currency}, opcional)", "Entradas previstas do mês (${st.currency}, opcional)"),
                         projectedText,
@@ -243,21 +339,8 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                                                 "NO mueve dinero: disponible sigue en ${fmtMoney(st.budgetAvailableCents, st.currency)} y comprometido en ${fmtMoney(st.budgetCommittedCents, st.currency)}.",
                                                 "NÃO move dinheiro: disponível segue em ${fmtMoney(st.budgetAvailableCents, st.currency)} e comprometido em ${fmtMoney(st.budgetCommittedCents, st.currency)}."
                                             ),
-                                            t(
-                                                lang,
-                                                "Habilita publicar trabajos y nuevos compromisos durante $currentMonth.",
-                                                "Habilita publicar trabalhos e novos compromissos durante $currentMonth."
-                                            ),
-                                            t(
-                                                lang,
-                                                "Los ingresos reales que registre el Banco y el sobrante anterior ya forman el disponible; el arrastre es automático.",
-                                                "As entradas reais que o Banco registrar e a sobra anterior já formam o disponível; o arraste é automático."
-                                            ),
-                                            t(
-                                                lang,
-                                                "Queda registrado en el Historial con tu firma.",
-                                                "Fica registrado no Histórico com sua assinatura."
-                                            )
+                                            t(lang, "Habilita publicar trabajos y nuevos compromisos durante $currentMonth.", "Habilita publicar trabalhos e novos compromissos durante $currentMonth."),
+                                            t(lang, "Queda registrado en el Historial con tu firma y requiere tu PIN.", "Fica registrado no Histórico com sua assinatura e requer seu PIN.")
                                         ),
                                         confirmLabel = if (budgetApproved) t(lang, "Actualizar plan", "Atualizar plano") else t(lang, "Aprobar plan", "Aprovar plano")
                                     )
@@ -269,74 +352,43 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                     Spacer(Modifier.height(4.dp))
                     SecondaryButton(
                         text = t(lang, "Cancelar", "Cancelar"),
-                        onClick = { showPlanForm = false; planError = null; localError = null }
+                        onClick = { showPlanForm = false; planError = null }
                     )
                 } else {
-                    Spacer(Modifier.height(8.dp))
                     SecondaryButton(
                         text = t(lang, "Actualizar plan del mes", "Atualizar plano do mês"),
                         onClick = { showPlanForm = true; planError = null }
                     )
                 }
-
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    t(lang, "Cierre mensual: qué es y cuándo ocurre", "Fechamento mensal: o que é e quando ocorre"),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(4.dp))
-                NoticeTip(
-                    t(
-                        lang,
-                        "Al empezar el día 1 en la hora del país, el mes anterior queda terminado. El Banco lo cierra automáticamente al estar en línea, sin voto extra; también puede cerrarlo a mano. Cerrar NO cambia el disponible: calcula resúmenes por menor, paga la retribución de buen ciudadano si está activa y guarda una foto de caja, presupuesto y comprometido. Después, ese mes ya no admite cambios. Si el Banco está desconectado, se cierra solo al reconectarse.",
-                        "Ao começar o dia 1 na hora do país, o mês anterior fica terminado. O Banco fecha automaticamente ao ficar online, sem voto extra; também pode fechar manualmente. Fechar NÃO muda o disponível: calcula resumos por menor, paga a retribuição de bom cidadão se ativa e guarda uma foto de caixa, orçamento e comprometido. Depois, esse mês não aceita mais mudanças. Se o Banco estiver offline, fecha sozinho ao reconectar."
-                    )
-                )
-                Spacer(Modifier.height(8.dp))
-                InfoRow(t(lang, "Último mes cerrado", "Último mês fechado"), st.lastClosedMonth.ifBlank { t(lang, "ninguno", "nenhum") })
-                InfoRow(
-                    t(lang, "Retribución buen ciudadano", "Retribuição bom cidadão"),
-                    if (st.goodCitizenEnabled) t(lang, "Activada (hasta 10% del impuesto)", "Ativada (até 10% do imposto)") else t(lang, "Desactivada", "Desativada")
-                )
-                Spacer(Modifier.height(4.dp))
-                SecondaryButton(
-                    text = if (st.goodCitizenEnabled) {
-                        t(lang, "Desactivar retribución", "Desativar retribuição")
-                    } else {
-                        t(lang, "Activar retribución (hasta 10%)", "Ativar retribuição (até 10%)")
-                    },
-                    onClick = {
-                        val enabling = !st.goodCitizenEnabled
-                        repo.proposeChange(
-                            type = "retribution.set",
-                            payload = buildJsonObject { put("enabled", enabling) },
-                            title = if (enabling) {
-                                t(lang, "Activar retribución de buen ciudadano", "Ativar retribuição de bom cidadão")
-                            } else {
-                                t(lang, "Desactivar retribución de buen ciudadano", "Desativar retribuição de bom cidadão")
-                            },
-                            impacts = listOf(
-                                if (enabling) {
-                                    t(
-                                        lang,
-                                        "Al cerrar cada mes, los menores sin multas ni deuda ese mes podrán recibir hasta 10% del impuesto pagado, solo si hay caja y presupuesto disponible.",
-                                        "Ao fechar cada mês, os menores sem multas nem dívida naquele mês poderão receber até 10% do imposto pago, só se houver caixa e orçamento disponível."
-                                    )
-                                } else {
-                                    t(lang, "Los cierres futuros ya no pagarán esta retribución.", "Os próximos fechamentos não pagarão mais esta retribuição.")
-                                },
-                                t(lang, "No crea deuda ni multas; el pago sale del presupuesto disponible y queda en el Historial.", "Não cria dívida nem multas; o pagamento sai do orçamento disponível e fica no Histórico.")
-                            ),
-                            confirmLabel = if (enabling) t(lang, "Activar", "Ativar") else t(lang, "Desactivar", "Desativar")
-                        )
-                    }
-                )
             }
         }
+    }
+}
 
+@Composable
+private fun GovRulesScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    var taxText by remember(st.taxBps) { mutableStateOf(bpsInput(st.taxBps)) }
+    var maintText by remember(st.maintenanceBps) { mutableStateOf(bpsInput(st.maintenanceBps)) }
+    var showRulesForm by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Impuesto y manutención", "Imposto e manutenção")) {
+            SubScreenHeader(
+                GovSection.RULES.icon,
+                t(lang, "Impuesto y manutención", "Imposto e manutenção"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Porcentajes que se descuentan de cada pago.", "Percentuais descontados de cada pagamento.")
+            )
+        }
+        item {
+            SectionCard {
                 InfoRow(t(lang, "Impuesto", "Imposto"), fmtPctBps(st.taxBps), emphasize = true)
                 InfoRow(t(lang, "Manutención base", "Manutenção base"), fmtPctBps(st.maintenanceBps), emphasize = true)
                 Text(
@@ -399,9 +451,36 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
         }
+    }
+}
 
+@Composable
+private fun GovMaintenanceScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
+    val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
+    var adjustMinor by remember { mutableStateOf<String?>(null) }
+    var extraText by remember { mutableStateOf("0") }
+    var adjustReason by remember { mutableStateOf("") }
+    var showAdjustForm by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Ajustes de manutención", "Ajustes de manutenção")) {
+            SubScreenHeader(
+                GovSection.MAINTENANCE.icon,
+                t(lang, "Ajustes de manutención", "Ajustes de manutenção"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Extra o descuento individual por menor.", "Extra ou desconto individual por menor.")
+            )
+        }
+        item {
+            SectionCard {
                 if (st.maintenanceAdjustments.isNotEmpty()) {
                     st.maintenanceAdjustments.forEach { (id, bps) ->
                         InfoRow(nameOf(id), fmtPctBps(bps))
@@ -413,6 +492,7 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                Spacer(Modifier.height(4.dp))
                 Text(
                     t(lang, "Se suma o resta a la manutención base de un menor al confirmar su trabajo. 0 elimina el ajuste.", "Soma ou subtrai da manutenção base de um menor ao confirmar o trabalho. 0 remove o ajuste."),
                     style = MaterialTheme.typography.bodySmall,
@@ -479,9 +559,34 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
         }
+    }
+}
 
+@Composable
+private fun GovInflationScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    var inflText by remember(st.inflationBps) { mutableStateOf(bpsInput(st.inflationBps)) }
+    var inflReason by remember { mutableStateOf("") }
+    var reviewDays by remember { mutableStateOf("7") }
+    var showInflationForm by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         item {
-            SectionCard(title = t(lang, "Inflación", "Inflação")) {
+            SubScreenHeader(
+                GovSection.INFLATION.icon,
+                t(lang, "Inflación", "Inflação"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Ajusta los pagos nuevos mientras esté vigente.", "Ajusta os pagamentos novos enquanto vigente.")
+            )
+        }
+        item {
+            SectionCard {
                 InfoRow(t(lang, "Vigente", "Vigente"), fmtPctBps(st.inflationBps), emphasize = st.inflationBps > 0)
                 if (st.inflationReason.isNotBlank()) InfoRow(t(lang, "Motivo", "Motivo"), st.inflationReason)
                 if (st.inflationReviewAt > 0) InfoRow(t(lang, "Revisión", "Revisão"), fmtTime(st.inflationReviewAt))
@@ -563,13 +668,88 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
             }
         }
     }
+}
 
-    if (showGuide) {
-        GuideDialog(
-            title = t(lang, "Guía de Gobierno", "Guia do Governo"),
-            lines = govGuide(lang),
-            lang = lang,
-            onDismiss = { showGuide = false }
-        )
+@Composable
+private fun GovCloseScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                GovSection.CLOSE.icon,
+                t(lang, "Cierre y retribución", "Fechamento e retribuição"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Qué pasa el día 1 y premio al buen ciudadano.", "O que acontece no dia 1 e prêmio ao bom cidadão.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Cierre mensual", "Fechamento mensal")) {
+                NoticeTip(
+                    t(
+                        lang,
+                        "Al empezar el día 1 en la hora del país, el mes anterior queda terminado. El Banco lo cierra automáticamente al estar en línea, sin voto extra; también puede cerrarlo a mano. Cerrar NO cambia el disponible: calcula resúmenes por menor, paga la retribución de buen ciudadano si está activa y guarda una foto de caja, presupuesto y comprometido. Después, ese mes ya no admite cambios. Si el Banco está desconectado, se cierra solo al reconectarse.",
+                        "Ao começar o dia 1 na hora do país, o mês anterior fica terminado. O Banco fecha automaticamente ao ficar online, sem voto extra; também pode fechar manualmente. Fechar NÃO muda o disponível: calcula resumos por menor, paga a retribuição de bom cidadão se ativa e guarda uma foto de caixa, orçamento e comprometido. Depois, esse mês não aceita mais mudanças. Se o Banco estiver offline, fecha sozinho ao reconectar."
+                    )
+                )
+                Spacer(Modifier.height(8.dp))
+                InfoRow(t(lang, "Último mes cerrado", "Último mês fechado"), st.lastClosedMonth.ifBlank { t(lang, "ninguno", "nenhum") })
+            }
+        }
+        item {
+            SectionCard(title = t(lang, "Retribución buen ciudadano", "Retribuição bom cidadão")) {
+                InfoRow(
+                    t(lang, "Estado", "Estado"),
+                    if (st.goodCitizenEnabled) t(lang, "Activada (hasta 10% del impuesto)", "Ativada (até 10% do imposto)") else t(lang, "Desactivada", "Desativada")
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    t(
+                        lang,
+                        "Al cerrar cada mes, los menores sin multas ni deuda ese mes pueden recibir hasta 10% del impuesto pagado, solo si hay caja y presupuesto disponible. No crea deuda ni multas.",
+                        "Ao fechar cada mês, os menores sem multas nem dívida naquele mês podem receber até 10% do imposto pago, só se houver caixa e orçamento disponível. Não cria dívida nem multas."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                SecondaryButton(
+                    text = if (st.goodCitizenEnabled) {
+                        t(lang, "Desactivar retribución", "Desativar retribuição")
+                    } else {
+                        t(lang, "Activar retribución (hasta 10%)", "Ativar retribuição (até 10%)")
+                    },
+                    onClick = {
+                        val enabling = !st.goodCitizenEnabled
+                        repo.proposeChange(
+                            type = "retribution.set",
+                            payload = buildJsonObject { put("enabled", enabling) },
+                            title = if (enabling) {
+                                t(lang, "Activar retribución de buen ciudadano", "Ativar retribuição de bom cidadão")
+                            } else {
+                                t(lang, "Desactivar retribución de buen ciudadano", "Desativar retribuição de bom cidadão")
+                            },
+                            impacts = listOf(
+                                if (enabling) {
+                                    t(
+                                        lang,
+                                        "Al cerrar cada mes, los menores sin multas ni deuda ese mes podrán recibir hasta 10% del impuesto pagado, solo si hay caja y presupuesto disponible.",
+                                        "Ao fechar cada mês, os menores sem multas nem dívida naquele mês poderão receber até 10% do imposto pago, só se houver caixa e orçamento disponível."
+                                    )
+                                } else {
+                                    t(lang, "Los cierres futuros ya no pagarán esta retribución.", "Os próximos fechamentos não pagarão mais esta retribuição.")
+                                },
+                                t(lang, "No crea deuda ni multas; el pago sale del presupuesto disponible y queda en el Historial.", "Não cria dívida nem multas; o pagamento sai do orçamento disponível e fica no Histórico.")
+                            ),
+                            confirmLabel = if (enabling) t(lang, "Activar", "Ativar") else t(lang, "Desactivar", "Desativar")
+                        )
+                    }
+                )
+            }
+        }
     }
 }

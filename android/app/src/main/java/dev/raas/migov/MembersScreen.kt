@@ -537,6 +537,7 @@ private fun InviteDialog(
     var inviteView by remember { mutableStateOf("qr") }
     var copied by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -559,22 +560,33 @@ private fun InviteDialog(
         ChipPicker(
             options = allowedRoles.map { it to roleName(lang, it) },
             selected = selectedRole,
-            onSelect = { selectedRole = it; invite = null; copied = false; error = null }
+            onSelect = { selectedRole = it; invite = null; copied = false; error = null; pin = "" }
         )
         Spacer(Modifier.height(8.dp))
         NoticeTip(roleDescription(lang, selectedRole))
         Spacer(Modifier.height(12.dp))
         if (invite == null) {
+            NoticeTip(
+                t(
+                    lang,
+                    "Crear una invitación es una acción importante: confirma con tu PIN de 4 dígitos. La invitación sirve una sola vez y dura 7 días.",
+                    "Criar um convite é uma ação importante: confirme com seu PIN de 4 dígitos. O convite serve uma só vez e dura 7 dias."
+                )
+            )
+            Spacer(Modifier.height(4.dp))
+            PinField(t(lang, "PIN de aprobación", "PIN de aprovação"), pin, { pin = it; error = null })
+            Spacer(Modifier.height(6.dp))
             PrimaryButton(
-                text = t(lang, "Crear invitación", "Criar convite"),
-                enabled = allowedRoles.isNotEmpty() && !loading,
+                text = t(lang, "Crear invitación con PIN", "Criar convite com PIN"),
+                enabled = allowedRoles.isNotEmpty() && !loading && pin.length == 4,
                 onClick = {
                     loading = true
                     error = null
                     scope.launch {
-                        val created = repo.createInvite(selectedRole)
+                        val (created, err) = repo.createInvite(selectedRole, pin)
                         loading = false
-                        if (created == null) error = "forbidden_or_status" else invite = created
+                        pin = ""
+                        if (created == null) error = err ?: "forbidden_or_status" else invite = created
                     }
                 }
             )
@@ -880,15 +892,13 @@ private fun RecoveryDialog(
     onDismiss: () -> Unit
 ) {
     var grant by remember(target) { mutableStateOf<RecoveryGrant?>(null) }
-    var failed by remember(target) { mutableStateOf(false) }
+    var pin by remember(target) { mutableStateOf("") }
+    var error by remember(target) { mutableStateOf<String?>(null) }
+    var loading by remember(target) { mutableStateOf(false) }
     var view by remember { mutableStateOf("qr") }
     var copied by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
-
-    LaunchedEffect(target.deviceId) {
-        val created = repo.createRecoveryGrant(target.deviceId)
-        if (created == null) failed = true else grant = created
-    }
 
     val encoded = remember(grant) { grant?.let { encodeRecoveryGrant(it) } }
     val qrBitmap = remember(encoded, view) {
@@ -908,13 +918,23 @@ private fun RecoveryDialog(
             )
         )
         Spacer(Modifier.height(12.dp))
-        if (failed) {
-            ErrorLine(errorText(lang, "forbidden_or_status"))
-        } else if (grant == null) {
-            Text(
-                t(lang, "Generando código firmado…", "Gerando código assinado…"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+        if (grant == null) {
+            PinField(t(lang, "PIN de aprobación", "PIN de aprovação"), pin, { pin = it; error = null })
+            if (error != null) ErrorLine(errorText(lang, error!!))
+            Spacer(Modifier.height(8.dp))
+            PrimaryButton(
+                text = t(lang, "Generar código con PIN", "Gerar código com PIN"),
+                enabled = pin.length == 4 && !loading,
+                onClick = {
+                    loading = true
+                    error = null
+                    scope.launch {
+                        val (created, err) = repo.createRecoveryGrant(target.deviceId, pin)
+                        loading = false
+                        pin = ""
+                        if (created == null) error = err ?: "forbidden_or_status" else grant = created
+                    }
+                }
             )
         } else {
             val current = grant!!

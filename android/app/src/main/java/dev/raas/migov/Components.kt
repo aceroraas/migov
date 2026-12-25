@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.HelpOutline
@@ -542,6 +543,56 @@ fun LanguageSwitch(lang: String, repo: Repository) {
 
 enum class Tone { NEUTRAL, PRIMARY, SUCCESS, WARNING, DANGER }
 
+/** Consistent back header for dedicated section screens inside a module or Settings. */
+@Composable
+fun SubScreenHeader(
+    icon: ImageVector,
+    title: String,
+    lang: String,
+    onBack: () -> Unit,
+    subtitle: String = "",
+    onHelp: (() -> Unit)? = null
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onBack) {
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = t(lang, "Volver", "Voltar"),
+                tint = MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Box(
+            Modifier.size(42.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(13.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (onHelp != null) {
+            IconButton(onClick = onHelp) {
+                Icon(
+                    Icons.Default.HelpOutline,
+                    contentDescription = if (title.isNotBlank()) "Guía: $title" else "Guía",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ModuleHeader(
     icon: ImageVector,
@@ -863,8 +914,8 @@ fun ApprovalHost(
             NoticeTip(
                 t(
                     lang,
-                    "Tu política local pide el PIN aprobatorio para cada cambio.",
-                    "Sua política local pede o PIN de aprovação para cada mudança."
+                    "Esta acción requiere tu PIN de 4 dígitos para confirmarse.",
+                    "Esta ação requer seu PIN de 4 dígitos para confirmar."
                 )
             )
             Spacer(Modifier.height(8.dp))

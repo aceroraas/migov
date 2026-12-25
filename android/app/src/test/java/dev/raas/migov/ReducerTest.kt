@@ -794,7 +794,8 @@ class ReducerTest {
         val govEvents = listOf(
             "member.role.set", "member.update", "member.delete", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
             "retribution.set", "budget.approve", "job.publish", "job.confirm", "job.reject", "job.cancel",
-            "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov"
+            "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov",
+            "app.update.approve", "app.update.cancel"
         )
         val minorEvents = listOf(
             "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
@@ -1147,6 +1148,93 @@ class ReducerTest {
         // Member with open fine cannot be deleted.
         val withFine = apply(st, ev("fine-open", "fine.create", govId, jsonObj("id" to "fo", "minorId" to m1, "title" to "T", "amountCents" to 100L, "reason" to "R")))
         fail(withFine, ev("del-fine", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "erase")), "member_has_pending")
+    }
+
+    @Test fun appUpdateAnnouncementRules() {
+        var st = base()
+        val sha = "a".repeat(64)
+        val url = "https://github.com/aceroraas/migov/releases/download/v1.2.0/migov-v1.2.0.apk"
+        fail(st, ev("up-bank", "app.update.approve", bankId, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "apkUrl" to url, "sha256" to sha)), "forbidden")
+        fail(st, ev("up-url", "app.update.approve", govId, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "apkUrl" to "https://evil.example/a.apk", "sha256" to sha)), "invalid_apk_url")
+        fail(st, ev("up-sha", "app.update.approve", govId, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "apkUrl" to url, "sha256" to "xyz")), "invalid_sha256")
+        fail(st, ev("up-code", "app.update.approve", govId, jsonObj("versionCode" to 0L, "versionName" to "1.2.0", "apkUrl" to url, "sha256" to sha)), "invalid_version")
+        st = apply(st, ev("up-ok", "app.update.approve", govId, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "apkUrl" to url, "sha256" to sha, "required" to true, "notes" to "Fix")))
+        val approved = st.approvedUpdate!!
+        assertEquals(3L, approved.versionCode)
+        assertEquals("1.2.0", approved.versionName)
+        assertTrue(approved.required)
+        assertEquals(govId, approved.approvedBy)
+        // Devices report their update status (minor allowed, observer forbidden).
+        st = apply(st, ev("up-status", "app.update.status", m1, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "status" to "DOWNLOADING", "detail" to "")))
+        assertEquals("DOWNLOADING", st.appUpdates.getValue(m1).status)
+        fail(st, ev("up-status-obs", "app.update.status", obsId, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "status" to "READY")), "forbidden")
+        fail(st, ev("up-status-bad", "app.update.status", m1, jsonObj("versionCode" to 3L, "versionName" to "1.2.0", "status" to "WHATEVER")), "invalid_status")
+        // Cannot announce an older version than the already approved one.
+        fail(st, ev("up-old", "app.update.approve", govId, jsonObj("versionCode" to 2L, "versionName" to "1.1.0", "apkUrl" to url, "sha256" to sha)), "old_update_version")
+        // Government can withdraw the announcement; non-government cannot.
+        fail(st, ev("up-cancel-bank", "app.update.cancel", bankId, jsonObj()), "forbidden")
+        val canceled = apply(st, ev("up-cancel", "app.update.cancel", govId, jsonObj()))
+        assertNull(canceled.approvedUpdate)
+        // Without a new announcement, nothing is forced again.
+        fail(canceled, ev("up-cancel-again", "app.update.cancel", govId, jsonObj()), "no_update")
+    }
+
+    @Test fun governmentAndBankCanBeCombinedOnOneMember() {
+        var st = base()
+        // Government promotes its own member to Government+Bank: can now author both kinds of events.
+        st = apply(st, ev("combine-gov", "member.role.set", govId, jsonObj(
+            "memberId" to govId,
+            "roles" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.GOVERNMENT))
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.BANK))
+            }
+        )))
+        val combined = st.members.first { it.deviceId == govId }
+        assertEquals(Roles.GOVERNMENT, combined.role)
+        assertTrue(combined.hasRole(Roles.GOVERNMENT))
+        assertTrue(combined.hasRole(Roles.BANK))
+        assertEquals(Roles.GOVERNMENT + "+" + Roles.BANK, Roles.GOVERNMENT + "+" + Roles.BANK)
+        st = apply(st, ev("comb-cash", "cash.move", govId, jsonObj("direction" to "IN", "amountCents" to 1000L, "reason" to "aporte")))
+        assertEquals(2_001_000L, st.cajaCents)
+        st = apply(st, ev("comb-rules", "rules.set", govId, jsonObj("taxBps" to 1200L, "maintenanceBps" to 100L)))
+        assertEquals(1200L, st.taxBps)
+        st = apply(st, ev("comb-method", "payment.method.save", govId, jsonObj(
+            "name" to "Efectivo", "active" to true, "requireAnyField" to true,
+            "fields" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("key", kotlinx.serialization.json.JsonPrimitive("nota")); put("label", kotlinx.serialization.json.JsonPrimitive("Nota")); put("type", kotlinx.serialization.json.JsonPrimitive("text")); put("required", kotlinx.serialization.json.JsonPrimitive(true))
+                })
+            }
+        )))
+        assertTrue(st.paymentMethods.any { it.name == "Efectivo" })
+        // Modules union: combined sees everything; single Government/Bank stay as before.
+        assertTrue(Roles.modulesForRoles(combined.effectiveRoles()).containsAll(listOf("gov", "bank", "members", "fines")))
+        // Combining Observer with another role is rejected.
+        fail(st, ev("comb-bad", "member.role.set", govId, jsonObj(
+            "memberId" to bankId,
+            "roles" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.BANK))
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.OBSERVER))
+            }
+        )), "invalid_role_combination")
+        // Minors can never be combined or change role.
+        fail(st, ev("comb-minor", "member.role.set", govId, jsonObj(
+            "memberId" to m1,
+            "roles" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.GOVERNMENT))
+            }
+        )), "cannot_change_minor_role")
+        // Bank can be promoted to Government+Bank too (result would have 2 Governments).
+        val promoted = apply(st, ev("comb-bank", "member.role.set", govId, jsonObj(
+            "memberId" to bankId,
+            "roles" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.GOVERNMENT))
+                add(kotlinx.serialization.json.JsonPrimitive(Roles.BANK))
+            }
+        )))
+        val b = promoted.members.first { it.deviceId == bankId }
+        assertTrue(b.hasRole(Roles.GOVERNMENT) && b.hasRole(Roles.BANK))
+        assertEquals(2, promoted.members.count { it.hasRole(Roles.GOVERNMENT) && it.active })
     }
 
     // ---------- budget plan, cash tracker, month close order ----------

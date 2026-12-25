@@ -89,6 +89,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    val isBank = me?.hasRole(Roles.BANK) == true
     if (!Roles.canSeeModule(role, "bank")) return
     val now = System.currentTimeMillis()
     val currentMonth = Reducer.monthKey(now, st.timezone)
@@ -168,7 +169,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                     tone = if (budgetApproved) Tone.SUCCESS else Tone.WARNING
                 )
             }
-            if (role == Roles.BANK) {
+            if (isBank) {
                 item {
                     ActionRow(
                         icon = BankSection.PAYMENTS.icon,
@@ -188,7 +189,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                     tone = if (pendingMonths.isEmpty()) Tone.PRIMARY else Tone.WARNING
                 )
             }
-            if (role == Roles.BANK) {
+            if (isBank) {
                 item {
                     ActionRow(
                         icon = BankSection.METHODS.icon,
@@ -220,7 +221,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
             BankSection.BUDGET -> BankBudgetScreen(ui, repo, lang, onBack)
             BankSection.PAYMENTS -> BankPaymentsScreen(ui, repo, lang, onBack)
             BankSection.CLOSE -> BankCloseScreen(ui, repo, lang, onBack)
-            BankSection.SETTLE -> BankSettleScreen(ui, repo, lang, role, onBack)
+            BankSection.SETTLE -> BankSettleScreen(ui, repo, lang, if (isBank) Roles.BANK else role, onBack)
             BankSection.METHODS -> BankMethodsScreen(ui, repo, lang, onBack)
         }
     }

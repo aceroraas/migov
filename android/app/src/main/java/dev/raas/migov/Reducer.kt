@@ -149,8 +149,8 @@ object Reducer {
     private fun withAccount(s: CountryState, a: Account): CountryState =
         s.copy(accounts = s.accounts + (a.deviceId to a))
 
-    private fun isGov(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.role == Roles.GOVERNMENT
-    private fun isBank(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.role == Roles.BANK
+    private fun isGov(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.hasRole(Roles.GOVERNMENT) == true
+    private fun isBank(s: CountryState, e: EventInput): Boolean = member(s, e.authorDeviceId)?.hasRole(Roles.BANK) == true
     private fun isMinorAuthor(s: CountryState, e: EventInput, minorId: String): Boolean =
         e.authorDeviceId == minorId && activeMinor(s, minorId) != null
 
@@ -242,7 +242,7 @@ object Reducer {
         // maps to allowed author roles. Extra ownership/status checks stay in each handler.
         val author = member(state, event.authorDeviceId)
         val allowedRoles = Roles.rolesForEvent(event.type)
-        if (author != null && allowedRoles != null && author.role !in allowedRoles) {
+        if (author != null && allowedRoles != null && allowedRoles.none { author.hasRole(it) }) {
             return fail(state, "forbidden")
         }
         return try {
@@ -254,6 +254,9 @@ object Reducer {
                 "member.avatar" -> updateOwnAvatar(state, event)
                 "member.recover" -> recoverMember(state, event)
                 "member.delete" -> deleteMember(state, event)
+                "app.update.approve" -> approveAppUpdate(state, event)
+                "app.update.cancel" -> cancelAppUpdate(state, event)
+                "app.update.status" -> reportAppUpdateStatus(state, event)
                 "member.join.request" -> fail(state, "not_state_event")
                 "rules.set" -> setRules(state, event)
                 "maintenance.adjust" -> adjustMaintenance(state, event)
@@ -306,15 +309,15 @@ object Reducer {
         if (st.members.isEmpty()) return fail(null, "no_members")
         val author = st.members.firstOrNull { it.deviceId == event.authorDeviceId && it.active }
             ?: return fail(null, "author_not_member")
-        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(null, "author_not_authority")
-        if (st.members.none { it.role == Roles.GOVERNMENT && it.active }) return fail(null, "no_government")
+        if (!author.hasRole(Roles.GOVERNMENT) && !author.hasRole(Roles.BANK)) return fail(null, "author_not_authority")
+        if (st.members.none { it.hasRole(Roles.GOVERNMENT) && it.active }) return fail(null, "no_government")
         return ok(st)
     }
 
     // ---- members ---------------------------------------------------------
     private fun addMember(s: CountryState, e: EventInput): ReduceOutcome {
         val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
-        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(s, "forbidden")
+        if (!author.hasRole(Roles.GOVERNMENT) && !author.hasRole(Roles.BANK)) return fail(s, "forbidden")
         val mEl = e.payload["member"] ?: return fail(s, "missing_member")
         val m = try {
             AppJson.decodeFromString<Member>(mEl.toString())
@@ -322,12 +325,12 @@ object Reducer {
             return fail(s, "invalid_member")
         }
         if (m.role !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) return fail(s, "invalid_role")
-        if (author.role == Roles.BANK && m.role != Roles.OBSERVER && m.role != Roles.MINOR) return fail(s, "bank_cannot_add_role")
+        if (!author.hasRole(Roles.GOVERNMENT) && author.hasRole(Roles.BANK) && m.role != Roles.OBSERVER && m.role != Roles.MINOR) return fail(s, "bank_cannot_add_role")
         if (m.deviceId.isBlank() || m.name.isBlank() || m.sigPubKey.isBlank() || m.encPubKey.isBlank()) return fail(s, "invalid_member_fields")
         if (s.members.any { it.deviceId == m.deviceId }) return fail(s, "duplicate_device")
         if (s.members.any { it.sigPubKey == m.sigPubKey || it.encPubKey == m.encPubKey }) return fail(s, "duplicate_key")
-        if (m.role == Roles.GOVERNMENT && s.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) return fail(s, "too_many_government")
-        var nm = m.copy(active = true, settled = false, joinedAt = e.createdAt)
+        if (m.role == Roles.GOVERNMENT && s.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } >= 2) return fail(s, "too_many_government")
+        var nm = m.copy(active = true, settled = false, joinedAt = e.createdAt, roles = emptyList())
         if (m.role == Roles.MINOR) {
             if (m.doc.isBlank() || m.username.isBlank()) return fail(s, "minor_requires_doc_username")
             if (s.members.any { it.role == Roles.MINOR && it.doc.equals(m.doc, ignoreCase = true) }) return fail(s, "duplicate_doc")
@@ -341,28 +344,44 @@ object Reducer {
         return ok(ns)
     }
 
-    /** GOV may reassign an active non-minor member between GOVERNMENT, BANK and OBSERVER. Minors never change role. */
+    /**
+     * GOV may reassign an active non-minor member between GOVERNMENT, BANK and OBSERVER, including
+     * a combined GOVERNMENT+BANK member. Minors never change role and Observer cannot be combined.
+     */
     private fun setMemberRole(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
         val memberId = e.payload.reqStr("memberId") ?: return fail(s, "missing_memberId")
-        val newRole = e.payload.reqStr("role") ?: return fail(s, "missing_role")
         val target = member(s, memberId) ?: return fail(s, "member_not_found")
-        if (target.role == Roles.MINOR || newRole == Roles.MINOR) return fail(s, "cannot_change_minor_role")
+        if (target.role == Roles.MINOR) return fail(s, "cannot_change_minor_role")
         if (target.settled) return fail(s, "member_not_found")
-        if (newRole !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER)) return fail(s, "invalid_role")
-        if (target.role == newRole) return fail(s, "same_role")
-        val govWithoutTarget = s.members.count { it.active && it.role == Roles.GOVERNMENT && it.deviceId != memberId }
-        val resultingGov = govWithoutTarget + if (newRole == Roles.GOVERNMENT) 1 else 0
+        val rolesEl = e.payload["roles"] as? JsonArray
+        val requested: Set<String> = if (rolesEl != null) {
+            rolesEl.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }.toSet()
+        } else {
+            val newRole = e.payload.reqStr("role") ?: return fail(s, "missing_role")
+            if (newRole == Roles.MINOR) return fail(s, "cannot_change_minor_role")
+            if (newRole !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER)) return fail(s, "invalid_role")
+            setOf(newRole)
+        }
+        if (requested.isEmpty()) return fail(s, "missing_role")
+        if (Roles.MINOR in requested) return fail(s, "cannot_change_minor_role")
+        if (requested.any { it !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR) }) return fail(s, "invalid_role")
+        if (requested !in ALLOWED_ROLE_SETS) return fail(s, "invalid_role_combination")
+        if (requested == target.effectiveRoles()) return fail(s, "same_role")
+        val govWithoutTarget = s.members.count { it.active && it.hasRole(Roles.GOVERNMENT) && it.deviceId != memberId }
+        val resultingGov = govWithoutTarget + if (Roles.GOVERNMENT in requested) 1 else 0
         if (resultingGov < 1) return fail(s, "last_government")
         if (resultingGov > 2) return fail(s, "too_many_government")
         val reason = e.payload.str("reason").trim()
-        val updated = target.copy(role = newRole)
+        val primary = primaryRoleFor(requested)
+        val updated = target.copy(role = primary, roles = canonicalRoleList(requested))
         val members = s.members.map { if (it.deviceId == memberId) updated else it }
         var ns = s.copy(members = members)
+        fun label(set: Set<String>): String = if (Roles.GOVERNMENT in set && Roles.BANK in set) "GOVERNMENT+BANK" else set.firstOrNull() ?: ""
         ns = addLedger(
             ns,
             e,
-            "Rol de ${target.name}: ${target.role} → $newRole" + if (reason.isNotBlank()) " ($reason)" else "",
+            "Rol de ${target.name}: ${label(target.effectiveRoles())} → ${label(requested)}" + if (reason.isNotBlank()) " ($reason)" else "",
             refId = memberId
         )
         return ok(ns)
@@ -371,7 +390,7 @@ object Reducer {
     /** Any writable member (including a minor) may change only their own profile photo. */
     private fun updateOwnAvatar(s: CountryState, e: EventInput): ReduceOutcome {
         val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
-        if (author.role == Roles.OBSERVER) return fail(s, "forbidden")
+        if (!author.hasRole(Roles.GOVERNMENT) && !author.hasRole(Roles.BANK) && !author.hasRole(Roles.MINOR)) return fail(s, "forbidden")
         if (author.settled) return fail(s, "forbidden_or_status")
         val avatar = e.payload.str("avatar").trim()
         if (avatar.length > 20000) return fail(s, "invalid_member_fields")
@@ -433,7 +452,7 @@ object Reducer {
      */
     private fun recoverMember(s: CountryState, e: EventInput): ReduceOutcome {
         val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
-        if (author.role != Roles.GOVERNMENT && author.role != Roles.BANK) return fail(s, "forbidden")
+        if (!author.hasRole(Roles.GOVERNMENT) && !author.hasRole(Roles.BANK)) return fail(s, "forbidden")
         val oldId = e.payload.reqStr("oldDeviceId") ?: return fail(s, "missing_oldDeviceId")
         val mEl = e.payload["member"] ?: return fail(s, "missing_member")
         val incoming = try {
@@ -443,7 +462,7 @@ object Reducer {
         }
         val target = s.members.firstOrNull { it.deviceId == oldId } ?: return fail(s, "member_not_found")
         if (!target.active || target.settled) return fail(s, "member_not_found")
-        if (author.role == Roles.BANK && target.role == Roles.GOVERNMENT) return fail(s, "forbidden")
+        if (!author.hasRole(Roles.GOVERNMENT) && author.hasRole(Roles.BANK) && target.hasRole(Roles.GOVERNMENT)) return fail(s, "forbidden")
         if (incoming.deviceId.isBlank() || incoming.sigPubKey.isBlank() || incoming.encPubKey.isBlank()) {
             return fail(s, "invalid_member_fields")
         }
@@ -512,7 +531,7 @@ object Reducer {
         val memberId = e.payload.reqStr("memberId") ?: return fail(s, "missing_memberId")
         val target = s.members.firstOrNull { it.deviceId == memberId && it.active } ?: return fail(s, "member_not_found")
         if (target.deviceId == e.authorDeviceId) return fail(s, "cannot_delete_self")
-        if (target.role == Roles.GOVERNMENT && s.members.count { it.role == Roles.GOVERNMENT && it.active } <= 1) {
+        if (target.hasRole(Roles.GOVERNMENT) && s.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } <= 1) {
             return fail(s, "last_government")
         }
         val moneyAction = e.payload.reqStr("moneyAction") ?: return fail(s, "missing_money_action")
@@ -550,6 +569,54 @@ object Reducer {
         }
         ns = addLedger(ns, e, "Miembro eliminado: ${target.name} (${target.role}) · dinero $moneyText", free, refId = memberId)
         return ok(ns)
+    }
+
+    private fun approveAppUpdate(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val versionCode = e.payload.long("versionCode") ?: return fail(s, "missing_versionCode")
+        if (versionCode <= 0 || versionCode > 1_000_000L) return fail(s, "invalid_version")
+        val versionName = e.payload.reqStr("versionName")?.trim() ?: return fail(s, "missing_versionName")
+        if (versionName.length > 40) return fail(s, "invalid_version")
+        val apkUrl = e.payload.reqStr("apkUrl")?.trim() ?: return fail(s, "missing_apkUrl")
+        if (!apkUrl.startsWith("https://github.com/") || apkUrl.length > 500) return fail(s, "invalid_apk_url")
+        val sha256 = e.payload.reqStr("sha256")?.trim()?.lowercase() ?: return fail(s, "missing_sha256")
+        if (!Regex("[0-9a-f]{64}").matches(sha256)) return fail(s, "invalid_sha256")
+        val currentApproved = s.approvedUpdate?.versionCode ?: 0L
+        if (versionCode < currentApproved) return fail(s, "old_update_version")
+        val required = e.payload.bool("required") ?: false
+        val notes = e.payload.str("notes").trim()
+        if (notes.length > 500) return fail(s, "note_too_long")
+        val update = ApprovedUpdate(
+            versionCode = versionCode, versionName = versionName, apkUrl = apkUrl, sha256 = sha256,
+            required = required, notes = notes, approvedBy = e.authorDeviceId, approvedAt = e.createdAt
+        )
+        val ns = addLedger(
+            s.copy(approvedUpdate = update),
+            e,
+            "Actualización de app anunciada por Gobierno: $versionName (código $versionCode" + (if (required) ", obligatoria" else ", opcional") + ")",
+            refId = versionName
+        )
+        return ok(ns)
+    }
+
+    private fun cancelAppUpdate(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val old = s.approvedUpdate ?: return fail(s, "no_update")
+        val ns = addLedger(s.copy(approvedUpdate = null), e, "Anuncio de actualización retirado por Gobierno: ${old.versionName}", refId = old.versionName)
+        return ok(ns)
+    }
+
+    private fun reportAppUpdateStatus(s: CountryState, e: EventInput): ReduceOutcome {
+        val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
+        if (author.role == Roles.OBSERVER) return fail(s, "forbidden")
+        val versionCode = e.payload.long("versionCode") ?: return fail(s, "missing_versionCode")
+        if (versionCode < 0 || versionCode > 1_000_000L) return fail(s, "invalid_version")
+        val versionName = e.payload.str("versionName").trim().take(40)
+        val status = e.payload.reqStr("status") ?: return fail(s, "missing_status")
+        if (status !in listOf("DOWNLOADING", "READY", "INSTALLED", "FAILED")) return fail(s, "invalid_status")
+        val detail = e.payload.str("detail").trim().take(200)
+        val report = AppUpdateReport(versionCode, versionName, status, detail, e.createdAt)
+        return ok(s.copy(appUpdates = s.appUpdates + (author.deviceId to report)))
     }
 
     // ---- government rules ------------------------------------------------

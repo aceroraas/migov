@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
 
 private enum class SettingsSection(val id: String, val icon: ImageVector) {
     LANGUAGE("language", Icons.Default.Language),
@@ -57,6 +59,7 @@ private enum class SettingsSection(val id: String, val icon: ImageVector) {
     GUIDES("guides", Icons.Default.MenuBook),
     BACKUP("backup", Icons.Default.Backup),
     CONNECTION("connection", Icons.Default.Wifi),
+    UPDATES("updates", Icons.Default.SystemUpdate),
     DANGER("danger", Icons.Default.DeleteForever)
 }
 
@@ -98,6 +101,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
         SettingsSection.GUIDES -> SettingsGuidesScreen(repo, lang, onBack)
         SettingsSection.BACKUP -> SettingsBackupScreen(repo, lang, onBack)
         SettingsSection.CONNECTION -> SettingsConnectionScreen(ui, repo, lang, onBack)
+        SettingsSection.UPDATES -> SettingsUpdatesScreen(ui, repo, lang, role = meRole, onBack = onBack)
         SettingsSection.DANGER -> SettingsDangerScreen(repo, lang, onBack)
     }
 }
@@ -242,6 +246,23 @@ private fun SettingsHub(
                 subtitle = relayLabel + " · " + t(lang, "URL del relay", "URL do relay"),
                 onClick = { onOpen(SettingsSection.CONNECTION) },
                 tone = if (ui.relayStatus == RelayStatus.OFFLINE) Tone.DANGER else Tone.PRIMARY
+            )
+        }
+
+        if (allows(SettingsSection.UPDATES)) item {
+            val approved = st?.approvedUpdate
+            val currentCode = UpdateManager.currentVersionCode(LocalContext.current)
+            val subtitle = when {
+                approved == null -> "MIGOV ${ui.identity?.let { BuildConfig.VERSION_NAME } ?: ""} · " + t(lang, "sin actualización anunciada", "sem atualização anunciada")
+                currentCode >= approved.versionCode -> t(lang, "Versión ${approved.versionName} instalada", "Versão ${approved.versionName} instalada")
+                else -> t(lang, "Actualización ${approved.versionName} anunciada por Gobierno", "Atualização ${approved.versionName} anunciada pelo Governo")
+            }
+            ActionRow(
+                icon = SettingsSection.UPDATES.icon,
+                title = t(lang, "Actualizaciones", "Atualizações"),
+                subtitle = subtitle,
+                onClick = { onOpen(SettingsSection.UPDATES) },
+                tone = if (approved != null && currentCode < approved.versionCode) Tone.WARNING else Tone.PRIMARY
             )
         }
 
@@ -391,7 +412,7 @@ private fun SettingsDeviceScreen(ui: UiState, repo: Repository, lang: String, ro
                 InfoRow(t(lang, "País", "País"), st?.name ?: "—")
                 InfoRow(
                     t(lang, "Rol", "Papel"),
-                    roleName(lang, id?.role ?: "") + if (Roles.isReadOnly(id?.role ?: "")) " · " + t(lang, "solo lectura", "somente leitura") else ""
+                    (if (me != null) memberRoleName(lang, me) else roleName(lang, id?.role ?: "")) + if (Roles.isReadOnly(id?.role ?: "")) " · " + t(lang, "solo lectura", "somente leitura") else ""
                 )
                 if (st != null) {
                     val me = st.members.firstOrNull { it.deviceId == id?.deviceId }
@@ -771,6 +792,250 @@ private fun SettingsConnectionScreen(ui: UiState, repo: Repository, lang: String
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+    }
+}
+
+private fun updateStatusLabel(lang: String, status: String): String = when (status) {
+    "INSTALLED" -> t(lang, "Instalada", "Instalada")
+    "READY" -> t(lang, "Lista para instalar", "Pronta para instalar")
+    "DOWNLOADING" -> t(lang, "Descargando", "Baixando")
+    "FAILED" -> t(lang, "Falló", "Falhou")
+    else -> status
+}
+
+@Composable
+private fun SettingsUpdatesScreen(ui: UiState, repo: Repository, lang: String, role: String, onBack: () -> Unit) {
+    val st = ui.state
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val currentCode = remember { UpdateManager.currentVersionCode(context) }
+    val currentName = remember { UpdateManager.currentVersionName(context) }
+    val approved = st?.approvedUpdate
+    val isGov = role == Roles.GOVERNMENT
+    var checking by remember { mutableStateOf(false) }
+    var latest by remember { mutableStateOf<GithubUpdate?>(null) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+    var requiredToggle by remember { mutableStateOf(false) }
+    var hint by remember { mutableStateOf<String?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.Default.SystemUpdate,
+                t(lang, "Actualizaciones", "Atualizações"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Solo Gobierno aprueba nuevas versiones; el APK se baja de GitHub.", "Só o Governo aprova novas versões; o APK baixa do GitHub.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Este dispositivo", "Este aparelho")) {
+                InfoRow(t(lang, "Versión instalada", "Versão instalada"), "$currentName (código $currentCode)")
+                val nowStatus = if (approved != null) UpdateManager.localStatus(context, approved.versionCode) else null
+                if (approved != null && nowStatus != null) {
+                    InfoRow(t(lang, "Estado de la actualización", "Estado da atualização"), updateStatusLabel(lang, nowStatus.first) + if (nowStatus.second.isNotBlank()) " · ${nowStatus.second}" else "")
+                }
+            }
+        }
+        if (approved != null) {
+            val target = ApprovedUpdate(approved.versionCode, approved.versionName, approved.apkUrl, approved.sha256, approved.required)
+            val status = UpdateManager.localStatus(context, approved.versionCode)
+            val needsUpdate = currentCode < approved.versionCode
+            item {
+                SectionCard(title = t(lang, "Anunciada por Gobierno", "Anunciada pelo Governo")) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${approved.versionName} · " + t(lang, "código", "código") + " ${approved.versionCode}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        StatusPill(
+                            if (approved.required) t(lang, "Obligatoria", "Obrigatória") else t(lang, "Opcional", "Opcional"),
+                            if (approved.required) Tone.WARNING else Tone.PRIMARY
+                        )
+                    }
+                    if (approved.notes.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(approved.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (!needsUpdate) {
+                        NoticeTip(t(lang, "Este dispositivo ya tiene la versión anunciada o una más nueva.", "Este aparelho já tem a versão anunciada ou uma mais nova."))
+                    } else {
+                        when (status.first) {
+                            "READY" -> {
+                                NoticeTip(t(lang, "Descarga verificada. Toca para instalar; Android pedirá confirmar (o permitir instalar apps desconocidas para MIGOV).", "Download verificado. Toque para instalar; o Android pedirá confirmar (ou permitir instalar apps desconhecidas para o MIGOV)."))
+                                Spacer(Modifier.height(6.dp))
+                                PrimaryButton(
+                                    text = t(lang, "Instalar actualización ${approved.versionName}", "Instalar atualização ${approved.versionName}"),
+                                    onClick = {
+                                        val ok = UpdateManager.launchInstall(context, UpdateManager.apkPath(context, approved.versionCode))
+                                        if (!ok) hint = "unknown_sources"
+                                    }
+                                )
+                            }
+                            "FAILED" -> {
+                                NoticeTip(t(lang, "La descarga falló (${status.second.ifBlank { "error" }}). No se reintenta sola para evitar bucles; puedes reintentar manualmente.", "O download falhou (${status.second.ifBlank { "erro" }}). Não tenta sozinho para evitar loops; você pode tentar manualmente."))
+                                Spacer(Modifier.height(6.dp))
+                                SecondaryButton(
+                                    text = t(lang, "Reintentar descarga", "Tentar download novamente"),
+                                    onClick = {
+                                        hint = null
+                                        UpdateManager.ensureDownloadScheduled(context, target, force = true)
+                                        repo.refresh()
+                                    }
+                                )
+                            }
+                            else -> {
+                                NoticeTip(t(lang, "Descargando en segundo plano desde GitHub… Se verifica SHA-256 y la firma antes de instalar.", "Baixando em segundo plano do GitHub… Verifica SHA-256 e a assinatura antes de instalar."))
+                                Spacer(Modifier.height(6.dp))
+                                SecondaryButton(
+                                    text = t(lang, "Reintentar descarga", "Tentar download novamente"),
+                                    onClick = {
+                                        hint = null
+                                        UpdateManager.ensureDownloadScheduled(context, target, force = true)
+                                        repo.refresh()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    if (hint != null) {
+                        Spacer(Modifier.height(4.dp))
+                        NoticeTip(t(lang, "Para instalar: activa 'Instalar apps desconocidas' para MIGOV en Ajustes de Android y vuelve a intentar.", "Para instalar: ative 'Instalar apps desconhecidas' para o MIGOV nas configurações do Android e tente novamente."))
+                    }
+                    if (isGov) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                repo.proposeChange(
+                                    type = "app.update.cancel",
+                                    payload = buildJsonObject { },
+                                    title = t(lang, "Retirar anuncio de actualización", "Retirar anúncio de atualização"),
+                                    impacts = listOf(
+                                        t(lang, "Se retira el anuncio de la versión ${approved.versionName}; los dispositivos que ya la instalaron la conservan.", "O anúncio da versão ${approved.versionName} é retirado; os aparelhos que já instalaram a mantêm."),
+                                        t(lang, "Los dispositivos que aún no actualizaron dejan de descargarla. Requiere tu PIN.", "Os aparelhos que ainda não atualizaram deixam de baixá-la. Requer seu PIN.")
+                                    ),
+                                    confirmLabel = t(lang, "Retirar anuncio", "Retirar anúncio")
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(t(lang, "Retirar anuncio", "Retirar anúncio")) }
+                    }
+                }
+            }
+            item {
+                SectionCard(title = t(lang, "Estado por miembro", "Estado por membro")) {
+                    val members = st?.members?.filter { it.active } ?: emptyList()
+                    val reports = st?.appUpdates ?: emptyMap()
+                    if (members.isEmpty()) {
+                        Text(t(lang, "Sin miembros activos.", "Sem membros ativos."), style = MaterialTheme.typography.bodySmall)
+                    }
+                    members.forEach { m ->
+                        val rep = reports[m.deviceId]
+                        val label = when {
+                            m.deviceId == ui.identity?.deviceId -> updateStatusLabel(lang, if (currentCode >= approved.versionCode) "INSTALLED" else UpdateManager.localStatus(context, approved.versionCode).first)
+                            rep == null -> t(lang, "Sin reportar", "Sem reportar")
+                            else -> updateStatusLabel(lang, rep.status)
+                        }
+                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(m.name + " · " + roleName(lang, m.role), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                            StatusPill(label, if (label == updateStatusLabel(lang, "INSTALLED")) Tone.SUCCESS else if (label == updateStatusLabel(lang, "FAILED")) Tone.DANGER else Tone.PRIMARY)
+                        }
+                    }
+                }
+            }
+        }
+        if (isGov) {
+            item {
+                SectionCard(title = t(lang, "GitHub", "GitHub")) {
+                    Text(
+                        t(
+                            lang,
+                            "Gobierno puede revisar la última release de GitHub y anunciarla o no. Si no la aprueba, ningún dispositivo la descarga. El APK se publica en GitHub Releases; el relay solo reparte el aviso firmado.",
+                            "O Governo pode revisar a última release do GitHub e anunciá-la ou não. Se não aprovar, nenhum aparelho a baixa. O APK é publicado no GitHub Releases; o relay só distribui o aviso assinado."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        enabled = !checking,
+                        onClick = {
+                            checking = true
+                            checkError = null
+                            latest = null
+                            scope.launch {
+                                val res = UpdateManager.fetchLatestRelease()
+                                checking = false
+                                latest = res.update
+                                checkError = res.error
+                                requiredToggle = res.update?.required ?: false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(if (checking) t(lang, "Consultando GitHub…", "Consultando o GitHub…") else t(lang, "Buscar última release en GitHub", "Buscar última release no GitHub")) }
+                    if (checkError != null) {
+                        Spacer(Modifier.height(4.dp))
+                        ErrorLine(
+                            when (checkError) {
+                                "no_update_manifest" -> t(lang, "La última release de GitHub no tiene migov-update.json; este build no puede anunciarla.", "A última release do GitHub não tem migov-update.json; este build não pode anunciá-la.")
+                                else -> t(lang, "No se pudo consultar GitHub (${checkError}).", "Não foi possível consultar o GitHub (${checkError}).")
+                            }
+                        )
+                    }
+                    latest?.let { up ->
+                        Spacer(Modifier.height(8.dp))
+                        InfoRow(t(lang, "Última en GitHub", "Última no GitHub"), "${up.versionName} · " + t(lang, "código", "código") + " ${up.versionCode}")
+                        if (up.notes.isNotBlank()) {
+                            Text(up.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (up.versionCode <= currentCode) {
+                            Spacer(Modifier.height(4.dp))
+                            NoticeTip(t(lang, "Este dispositivo ya está en esa versión o una más nueva.", "Este aparelho já está nessa versão ou uma mais nova."))
+                        } else {
+                            Spacer(Modifier.height(6.dp))
+                            FilterChip(
+                                selected = requiredToggle,
+                                onClick = { requiredToggle = !requiredToggle },
+                                label = { Text(t(lang, "Obligatoria (bloquea MIGOV hasta actualizar)", "Obrigatória (bloqueia o MIGOV até atualizar)")) }
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            PrimaryButton(
+                                text = t(lang, "Aprobar y anunciar ${up.versionName}", "Aprovar e anunciar ${up.versionName}"),
+                                onClick = {
+                                    repo.proposeChange(
+                                        type = "app.update.approve",
+                                        payload = jsonObj(
+                                            "versionCode" to up.versionCode,
+                                            "versionName" to up.versionName,
+                                            "apkUrl" to up.apkUrl,
+                                            "sha256" to up.sha256,
+                                            "required" to requiredToggle,
+                                            "notes" to up.notes
+                                        ),
+                                        title = t(lang, "Anunciar actualización ${up.versionName}", "Anunciar atualização ${up.versionName}"),
+                                        impacts = listOf(
+                                            t(lang, "Se anuncia MIGOV ${up.versionName} (código ${up.versionCode}) desde GitHub; los dispositivos la descargarán en segundo plano.", "Anuncia-se MIGOV ${up.versionName} (código ${up.versionCode}) do GitHub; os aparelhos vão baixá-la em segundo plano."),
+                                            t(lang, "SHA-256: ${up.sha256.take(16)}… · firma del APK verificada antes de instalar.", "SHA-256: ${up.sha256.take(16)}… · assinatura do APK verificada antes de instalar."),
+                                            if (requiredToggle) t(lang, "Es obligatoria: si un miembro no actualiza, MIGOV le quedará bloqueado (el teléfono sigue funcionando).", "É obrigatória: se um membro não atualizar, o MIGOV fica bloqueado para ele (o aparelho continua funcionando).")
+                                            else t(lang, "Es opcional: se avisa y se descarga; el miembro decide cuándo instalar.", "É opcional: avisa e baixa; o membro decide quando instalar."),
+                                            t(lang, "Si no apruebas nada, nadie actualiza. Requiere tu PIN.", "Se você não aprovar nada, ninguém atualiza. Requer seu PIN.")
+                                        ),
+                                        confirmLabel = t(lang, "Anunciar actualización", "Anunciar atualização")
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

@@ -56,6 +56,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.time.LocalDate
@@ -155,7 +156,7 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
     val role = me?.role ?: Roles.OBSERVER
     if (!Roles.canSeeModule(role, "members")) return
     val readOnly = Roles.isReadOnly(role)
-    val govCount = st.members.count { it.role == Roles.GOVERNMENT && it.active }
+    val govCount = st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active }
 
     var selectedId by remember { mutableStateOf<String?>(null) }
     var showInvite by remember { mutableStateOf(false) }
@@ -244,7 +245,7 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
             items(st.members.sortedBy { roleOrder(it.role) }, key = { it.deviceId }) { m ->
                 val age = if (m.role == Roles.MINOR) ageFromBirthDate(m.birthDate) else null
                 val detail = buildList {
-                    add(roleName(lang, m.role))
+                    add(memberRoleName(lang, m))
                     if (age != null) add(t(lang, "$age años", "$age anos"))
                     if (m.role == Roles.MINOR && m.username.isNotBlank()) add("@${m.username}")
                     if (m.settled) add(t(lang, "liquidado", "liquidado"))
@@ -278,7 +279,7 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
                             )
                         }
                         StatusPill(
-                            roleName(lang, m.role),
+                            memberRoleName(lang, m),
                             if (!m.active || m.settled) Tone.NEUTRAL else roleTone(m.role)
                         )
                     }
@@ -375,7 +376,7 @@ private fun DeleteMemberDialog(
                     payload = jsonObj("memberId" to target.deviceId, "moneyAction" to action),
                     title = t(lang, "Borrar miembro ${target.name}", "Apagar membro ${target.name}"),
                     impacts = listOf(
-                        t(lang, "${target.name} (${roleName(lang, target.role)}) sale del país y su dispositivo ya no podrá operar.", "${target.name} (${roleName(lang, target.role)}) sai do país e o aparelho dele não poderá mais operar."),
+                        t(lang, "${target.name} (${memberRoleName(lang, target)}) sale del país y su dispositivo ya no podrá operar.", "${target.name} (${memberRoleName(lang, target)}) sai do país e o aparelho dele não poderá mais operar."),
                         if (balance > 0) {
                             if (action == "budget") t(lang, "Su saldo de ${fmtMoney(balance, st.currency)} se retribuye al presupuesto disponible del país.", "O saldo de ${fmtMoney(balance, st.currency)} é devolvido ao orçamento disponível do país.")
                             else t(lang, "Su saldo de ${fmtMoney(balance, st.currency)} se borra del sistema.", "O saldo de ${fmtMoney(balance, st.currency)} é apagado do sistema.")
@@ -426,9 +427,9 @@ private fun MemberDetail(
     val canRecover = !readOnly &&
         (viewerRole == Roles.GOVERNMENT || viewerRole == Roles.BANK) &&
         member.active && !member.settled && !isSelf &&
-        !(viewerRole == Roles.BANK && member.role == Roles.GOVERNMENT)
+        !(viewerRole == Roles.BANK && member.hasRole(Roles.GOVERNMENT))
     val canDelete = viewerRole == Roles.GOVERNMENT && !isSelf && member.active &&
-        !(member.role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } <= 1)
+        !(member.hasRole(Roles.GOVERNMENT) && st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } <= 1)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -464,11 +465,11 @@ private fun MemberDetail(
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(Modifier.height(4.dp))
-                        StatusPill(roleName(lang, member.role), roleTone(member.role))
+                        StatusPill(memberRoleName(lang, member), if (member.hasRole(Roles.GOVERNMENT)) Tone.PRIMARY else roleTone(member.role))
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                InfoRow(t(lang, "Rol", "Papel"), roleName(lang, member.role), emphasize = true)
+                InfoRow(t(lang, "Rol", "Papel"), memberRoleName(lang, member), emphasize = true)
                 if (member.role == Roles.MINOR) {
                     if (member.username.isNotBlank()) InfoRow(t(lang, "Usuario", "Usuário"), "@${member.username}")
                     if (member.doc.isNotBlank()) InfoRow(t(lang, "Documento ficticio", "Documento fictício"), member.doc)
@@ -593,7 +594,7 @@ private fun MemberDetail(
                                 "Para recuperar tu propia cuenta, pide el código a un miembro de Gobierno.",
                                 "Para recuperar sua própria conta, peça o código a um membro do Governo."
                             )
-                        } else if (st.members.count { it.role == Roles.GOVERNMENT && it.active } > 1) {
+                        } else if (st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } > 1) {
                             t(
                                 lang,
                                 "Para recuperar tu propia cuenta, pide el código al otro miembro de Gobierno.",
@@ -609,7 +610,7 @@ private fun MemberDetail(
                     )
                 }
             }
-            if (viewerRole == Roles.BANK && member.role == Roles.GOVERNMENT) {
+            if (viewerRole == Roles.BANK && member.hasRole(Roles.GOVERNMENT)) {
                 item {
                     NoticeTip(
                         t(
@@ -877,12 +878,21 @@ private fun RoleDialog(
     repo: Repository,
     onDismiss: () -> Unit
 ) {
-    val options = listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER)
-    val govWithoutTarget = govCount - if (target.role == Roles.GOVERNMENT && target.active) 1 else 0
-    fun resultingGov(role: String): Int = govWithoutTarget + if (role == Roles.GOVERNMENT) 1 else 0
-    fun enabledFor(role: String): Boolean = role != target.role && resultingGov(role) in 1..2
+    val options: List<Set<String>> = listOf(
+        setOf(Roles.GOVERNMENT),
+        setOf(Roles.BANK),
+        setOf(Roles.OBSERVER),
+        COMBINED_GOV_BANK
+    )
+    val targetRoles = target.effectiveRoles()
+    val govWithoutTarget = govCount - if (target.hasRole(Roles.GOVERNMENT) && target.active) 1 else 0
+    fun resultingGov(roles: Set<String>): Int = govWithoutTarget + if (Roles.GOVERNMENT in roles) 1 else 0
+    fun enabledFor(roles: Set<String>): Boolean = roles != targetRoles && resultingGov(roles) in 1..2
+    fun descFor(roles: Set<String>): String = if (roles == COMBINED_GOV_BANK) {
+        t(lang, "Gobierno y Banco en el mismo miembro: ve todos los módulos y puede operar como Gobierno y como Banco (caja, tasa, nómina, cierre y pagos).", "Governo e Banco no mesmo membro: vê todos os módulos e pode operar como Governo e como Banco (caixa, taxa, folha, fechamento e pagamentos).")
+    } else roleDescription(lang, primaryRoleFor(roles))
 
-    var selectedRole by remember(target) { mutableStateOf<String?>(null) }
+    var selectedRoles by remember(target) { mutableStateOf<Set<String>?>(null) }
     var reason by remember(target) { mutableStateOf("") }
 
     AppDialog(
@@ -893,19 +903,19 @@ private fun RoleDialog(
         NoticeTip(
             t(
                 lang,
-                "Rol actual: ${roleName(lang, target.role)}. El cambio afecta qué pestañas y acciones ve este miembro en todos los dispositivos; no mueve dinero ni cambia sus saldos.",
-                "Papel atual: ${roleName(lang, target.role)}. A mudança afeta quais abas e ações este membro vê em todos os aparelhos; não move dinheiro nem muda seus saldos."
+                "Rol actual: ${roleSetName(lang, targetRoles)}. El cambio afecta qué pestañas y acciones ve este miembro en todos los dispositivos; no mueve dinero ni cambia sus saldos.",
+                "Papel atual: ${roleSetName(lang, targetRoles)}. A mudança afeta quais abas e ações este membro vê em todos os aparelhos; não move dinheiro nem muda seus saldos."
             )
         )
         Spacer(Modifier.height(10.dp))
-        options.forEach { r ->
-            val enabled = enabledFor(r)
-            val selected = selectedRole == r
+        options.forEach { roles ->
+            val enabled = enabledFor(roles)
+            val selected = selectedRoles == roles
             val why = when {
-                r == target.role -> t(lang, "Rol actual", "Papel atual")
-                resultingGov(r) < 1 -> t(lang, "No puede quedar sin Gobierno", "Não pode ficar sem Governo")
-                resultingGov(r) > 2 -> t(lang, "Ya hay 2 Gobiernos activos", "Já há 2 Governos ativos")
-                else -> roleDescription(lang, r)
+                roles == targetRoles -> t(lang, "Rol actual", "Papel atual")
+                resultingGov(roles) < 1 -> t(lang, "No puede quedar sin Gobierno", "Não pode ficar sem Governo")
+                resultingGov(roles) > 2 -> t(lang, "Ya hay 2 Gobiernos activos", "Já há 2 Governos ativos")
+                else -> descFor(roles)
             }
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -918,12 +928,12 @@ private fun RoleDialog(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .clickable(enabled = enabled) { selectedRole = r }
+                    .clickable(enabled = enabled) { selectedRoles = roles }
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            roleName(lang, r),
+                            roleSetName(lang, roles),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -931,25 +941,21 @@ private fun RoleDialog(
                         )
                         if (selected) StatusPill(t(lang, "Elegido", "Escolhido"), Tone.PRIMARY)
                     }
-                    Text(
-                        why,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text(why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
         Field(t(lang, "Motivo (opcional)", "Motivo (opcional)"), reason, { if (it.length <= 160) reason = it })
         Spacer(Modifier.height(10.dp))
-        val chosen = selectedRole
+        val chosen = selectedRoles
         if (chosen != null) {
             BulletList(
                 listOf(
-                    t(lang, "Rol: ${roleName(lang, target.role)} → ${roleName(lang, chosen)}", "Papel: ${roleName(lang, target.role)} → ${roleName(lang, chosen)}"),
-                    roleDescription(lang, chosen),
+                    t(lang, "Rol: ${roleSetName(lang, targetRoles)} → ${roleSetName(lang, chosen)}", "Papel: ${roleSetName(lang, targetRoles)} → ${roleSetName(lang, chosen)}"),
+                    descFor(chosen),
                     t(lang, "Se mantienen su identidad, saldos, historial y referencias.", "Mantêm-se sua identidade, saldos, histórico e referências."),
-                    t(lang, "El miembro verá solo los módulos permitidos para su nuevo rol.", "O membro verá apenas os módulos permitidos para seu novo papel.")
+                    t(lang, "El miembro verá los módulos permitidos para su nuevo rol (o combinación).", "O membro verá os módulos permitidos para seu novo papel (ou combinação).")
                 )
             )
             Spacer(Modifier.height(12.dp))
@@ -958,18 +964,26 @@ private fun RoleDialog(
             text = t(lang, "Revisar y confirmar rol", "Revisar e confirmar papel"),
             enabled = chosen != null,
             onClick = {
-                val role = chosen ?: return@PrimaryButton
+                val roles = chosen ?: return@PrimaryButton
+                val payload = buildJsonObject {
+                    put("memberId", target.deviceId)
+                    if (roles == COMBINED_GOV_BANK) {
+                        put("roles", buildJsonArray {
+                            add(kotlinx.serialization.json.JsonPrimitive(Roles.GOVERNMENT))
+                            add(kotlinx.serialization.json.JsonPrimitive(Roles.BANK))
+                        })
+                    } else {
+                        put("role", primaryRoleFor(roles))
+                    }
+                    put("reason", reason.trim())
+                }
                 repo.proposeChange(
                     type = "member.role.set",
-                    payload = buildJsonObject {
-                        put("memberId", target.deviceId)
-                        put("role", role)
-                        put("reason", reason.trim())
-                    },
+                    payload = payload,
                     title = t(lang, "Cambiar rol de ${target.name}", "Mudar papel de ${target.name}"),
                     impacts = listOf(
-                        t(lang, "Rol de ${target.name}: ${roleName(lang, target.role)} → ${roleName(lang, role)}", "Papel de ${target.name}: ${roleName(lang, target.role)} → ${roleName(lang, role)}"),
-                        roleDescription(lang, role),
+                        t(lang, "Rol de ${target.name}: ${roleSetName(lang, targetRoles)} → ${roleSetName(lang, roles)}", "Papel de ${target.name}: ${roleSetName(lang, targetRoles)} → ${roleSetName(lang, roles)}"),
+                        descFor(roles),
                         t(lang, "No cambia el dinero ni los registros; solo los permisos y pestañas de ese miembro.", "Não muda o dinheiro nem os registros; apenas as permissões e abas desse membro."),
                         t(lang, if (reason.trim().isNotBlank()) "Motivo: ${reason.trim()}" else "Sin motivo indicado.", if (reason.trim().isNotBlank()) "Motivo: ${reason.trim()}" else "Sem motivo indicado.")
                     ),
@@ -1109,7 +1123,7 @@ private fun RecoveryDialog(
                 t(lang, "1. En el dispositivo nuevo: Acceder → Recuperar cuenta.", "1. No aparelho novo: Acessar → Recuperar conta."),
                 t(lang, "2. Escanea este QR o pega el código y crea un PIN nuevo.", "2. Escaneie este QR ou cole o código e crie um PIN novo."),
                 t(lang, "3. La solicitud llega sola a este dispositivo; la cuenta se actualiza y los datos se descargan automáticamente.", "3. A solicitação chega sozinha a este aparelho; a conta é atualizada e os dados baixam automaticamente."),
-                t(lang, "4. Conserva su rol (${roleName(lang, target.role)}), saldos, multas e historial. El dispositivo anterior pierde el acceso.", "4. Mantém seu papel (${roleName(lang, target.role)}), saldos, multas e histórico. O aparelho anterior perde o acesso.")
+                t(lang, "4. Conserva su rol (${memberRoleName(lang, target)}), saldos, multas e historial. El dispositivo anterior pierde el acceso.", "4. Mantém seu papel (${memberRoleName(lang, target)}), saldos, multas e histórico. O aparelho anterior perde o acesso.")
             )
         )
         Spacer(Modifier.height(10.dp))

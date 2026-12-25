@@ -31,12 +31,23 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.math.max
 
 private fun decodePaymentPhoto(b64: String): ImageBitmap? = try {
     val bytes = Base64.decode(b64, Base64.DEFAULT)
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+} catch (_: Exception) {
+    null
+}
+
+/** Creates a cache file + content URI for taking a payment QR/photo with the phone camera. */
+fun createPaymentPhotoUri(context: Context): Uri? = try {
+    val dir = File(context.cacheDir, "payment_photos").apply { mkdirs() }
+    val file = File.createTempFile("pix_", ".jpg", dir)
+    FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
 } catch (_: Exception) {
     null
 }

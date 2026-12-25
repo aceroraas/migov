@@ -57,6 +57,8 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
     val myId = ui.identity?.deviceId ?: ""
     val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    val isBank = me?.hasRole(Roles.BANK) == true
+    val isMinor = me?.hasRole(Roles.MINOR) == true
     if (!Roles.canSeeModule(role, "transfers")) return
     val recipients = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled && it.deviceId != myId }
     val memberOf = { id: String -> st.members.firstOrNull { it.deviceId == id } }
@@ -78,7 +80,7 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
 
     val ordered = st.transfers.sortedWith(
         compareBy(
-            { tr -> if (role == Roles.BANK && tr.status == "REQUESTED") 0 else 1 },
+            { tr -> if (isBank && tr.status == "REQUESTED") 0 else 1 },
             { -it.createdAt }
         )
     )
@@ -104,7 +106,7 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
             item { ErrorLine(localError) }
         }
 
-        if (role == Roles.MINOR && me?.settled != true) {
+        if (isMinor && me?.settled != true) {
             item {
                 BalanceHero(
                     label = t(lang, "Saldo libre", "Saldo livre"),
@@ -185,8 +187,8 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
             item {
                 EmptyState(
                     lang,
-                    if (role == Roles.MINOR) "Todavía no hiciste transferencias." else "No hay transferencias.",
-                    if (role == Roles.MINOR) "Você ainda não fez transferências." else "Não há transferências."
+                    if (isMinor) "Todavía no hiciste transferencias." else "No hay transferencias.",
+                    if (isMinor) "Você ainda não fez transferências." else "Não há transferências."
                 )
             }
         }
@@ -216,7 +218,7 @@ fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
                 )
                 if (tr.executedAt > 0) InfoRow(t(lang, "Ejecutada", "Executada"), fmtTime(tr.executedAt))
                 if (tr.reason.isNotBlank()) InfoRow(t(lang, "Motivo", "Motivo"), tr.reason)
-                if (role == Roles.BANK && tr.status == "REQUESTED") {
+                if (isBank && tr.status == "REQUESTED") {
                     Spacer(Modifier.height(8.dp))
                     PrimaryButton(
                         text = t(lang, "Ejecutar transferencia", "Executar transferência"),

@@ -1,5 +1,8 @@
 package dev.raas.migov
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -72,6 +75,9 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
     val myId = ui.identity?.deviceId ?: ""
     val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    val isGov = me?.hasRole(Roles.GOVERNMENT) == true
+    val isBank = me?.hasRole(Roles.BANK) == true
+    val isMinor = me?.hasRole(Roles.MINOR) == true
     if (!Roles.canSeeModule(role, "payments")) return
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val activeMethods = st.paymentMethods.filter { it.active }
@@ -82,6 +88,8 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
     var concept by remember { mutableStateOf("") }
     var fieldValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var pendingPhotoKey by remember { mutableStateOf<String?>(null) }
+    var pendingCameraKey by remember { mutableStateOf<String?>(null) }
+    var cameraUri by remember { mutableStateOf<Uri?>(null) }
     var localError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
     var showGuide by remember { mutableStateOf(false) }
@@ -93,6 +101,45 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
             val b64 = loadPaymentPhotoBase64(context, uri)
             if (b64 == null) localError = "invalid_field_value"
             else { fieldValues = fieldValues + (key to b64); localError = null }
+        }
+    }
+    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val key = pendingCameraKey
+        val uri = cameraUri
+        pendingCameraKey = null
+        cameraUri = null
+        if (ok && key != null && uri != null) {
+            val b64 = loadPaymentPhotoBase64(context, uri)
+            if (b64 == null) localError = "invalid_field_value"
+            else { fieldValues = fieldValues + (key to b64); localError = null }
+        }
+    }
+    fun launchCamera(key: String) {
+        val uri = createPaymentPhotoUri(context)
+        if (uri == null) {
+            localError = "camera_error"
+            pendingCameraKey = null
+            return
+        }
+        pendingCameraKey = key
+        cameraUri = uri
+        takePictureLauncher.launch(uri)
+    }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val key = pendingCameraKey
+        if (granted && key != null) launchCamera(key)
+        else {
+            pendingCameraKey = null
+            localError = "camera_permission"
+        }
+    }
+    fun startCamera(key: String) {
+        pendingPhotoKey = null
+        pendingCameraKey = key
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchCamera(key)
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
@@ -155,7 +202,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
             item { ErrorLine(errorText(lang, localError!!)) }
         }
 
-        if (role == Roles.MINOR && me?.settled != true) {
+        if (isMinor && me?.settled != true) {
             item {
                 BalanceHero(
                     label = t(lang, "Saldo libre", "Saldo livre"),
@@ -188,6 +235,8 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                     )
                 } else {
                     SectionCard(title = t(lang, "Nuevo pago", "Novo pagamento")) {
+                        NoticeTip(t(lang, "Saldo libre disponible: ${fmtMoney(myAcc.freeCents, st.currency)}. No puedes pedir un pago mayor a ese saldo.", "Saldo livre disponível: ${fmtMoney(myAcc.freeCents, st.currency)}. Você não pode pedir um pagamento maior que esse saldo."))
+                        Spacer(Modifier.height(4.dp))
                         Field(t(lang, "Monto (${st.currency})", "Valor (${st.currency})"), amountText, { amountText = it; localError = null }, numeric = true)
                         Field(t(lang, "Descripción breve", "Descrição breve"), concept, { concept = it; localError = null })
                         Spacer(Modifier.height(4.dp))
@@ -204,18 +253,36 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                                         Spacer(Modifier.height(4.dp))
                                         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         if (value.isBlank()) {
-                                            OutlinedButton(
-                                                onClick = { pendingPhotoKey = def.key; photoLauncher.launch("image/*") },
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Text(t(lang, "Adjuntar foto (temporal, solo la ve el Banco)", "Anexar foto (temporária, só o Banco vê)"))
-                                            }
-                                        } else {
-                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(t(lang, "Foto adjunta ✓", "Foto anexada ✓"), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                                OutlinedButton(onClick = { pendingPhotoKey = def.key; photoLauncher.launch("image/*") }) {
-                                                    Text(t(lang, "Cambiar", "Trocar"))
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                OutlinedButton(
+                                                    onClick = { pendingPhotoKey = def.key; pendingCameraKey = null; photoLauncher.launch("image/*") },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text(t(lang, "Galería", "Galeria"))
                                                 }
+                                                OutlinedButton(
+                                                    onClick = { startCamera(def.key) },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text(t(lang, "Cámara", "Câmera"))
+                                                }
+                                            }
+                                            Text(
+                                                t(lang, "Foto temporal: solo la ve el Banco y se borra al resolver el pago.", "Foto temporária: só o Banco vê e é apagada ao resolver o pagamento."),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        } else {
+                                            Text(t(lang, "Foto adjunta ✓", "Foto anexada ✓"), style = MaterialTheme.typography.bodyMedium)
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                OutlinedButton(
+                                                    onClick = { pendingPhotoKey = def.key; pendingCameraKey = null; photoLauncher.launch("image/*") },
+                                                    modifier = Modifier.weight(1f)
+                                                ) { Text(t(lang, "Cambiar", "Trocar")) }
+                                                OutlinedButton(
+                                                    onClick = { startCamera(def.key) },
+                                                    modifier = Modifier.weight(1f)
+                                                ) { Text(t(lang, "Cámara", "Câmera")) }
                                             }
                                             OutlinedButton(
                                                 onClick = { fieldValues = fieldValues - def.key; localError = null },
@@ -241,6 +308,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                                 val fieldErr = if (cents != null && cents > 0 && concept.isNotBlank()) Reducer.paymentFieldsError(methodObj, fieldValues) else null
                                 when {
                                     cents == null || cents <= 0 -> localError = "invalid_amount"
+                                    cents > myAcc.freeCents -> localError = "insufficient_free"
                                     method.isBlank() || selectedMethod == null -> localError = "missing_method"
                                     concept.isBlank() -> localError = "missing_concept"
                                     fieldErr != null -> localError = fieldErr
@@ -304,7 +372,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                     Spacer(Modifier.height(4.dp))
                     Text(fmtMoney(req.amountCents, st.currency), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     InfoRow(t(lang, "Método", "Método"), req.method)
-                    PaymentFieldsView(req, role, lang)
+                    PaymentFieldsView(req, if (isBank) Roles.BANK else role, lang)
                     Spacer(Modifier.height(6.dp))
                     SecondaryButton(
                         text = t(lang, "Cancelar solicitud", "Cancelar solicitação"),
@@ -348,18 +416,18 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                 item { NoticeTip(t(lang, "No tienes pagos rechazados ni cancelados.", "Você não tem pagamentos recusados nem cancelados.")) }
             }
             items(rejectedMine, key = { "rej-${it.id}" }) { req -> MinorPaymentResultCard(req, st.currency, lang) }
-        } else if (role == Roles.MINOR) {
+        } else if (isMinor) {
             item {
                 NoticeTip(t(lang, "Tu cuenta ya fue liquidada al cumplir la mayoría de edad.", "Sua conta já foi liquidada ao completar a maioridade."))
             }
         }
 
-        if (role != Roles.MINOR) {
+        if (!isMinor) {
             if (st.paymentRequests.isEmpty()) {
                 item { EmptyState(lang, "No hay solicitudes de pago.", "Não há solicitações de pagamento.") }
             }
             items(ordered, key = { "admin-${it.id}" }) { req ->
-                val isOwner = role == Roles.MINOR && req.minorId == myId && me?.settled != true
+                val isOwner = isMinor && req.minorId == myId && me?.settled != true
                 SectionCard {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                         Text(req.concept, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -370,7 +438,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                     Spacer(Modifier.height(10.dp))
                     Text(fmtMoney(req.amountCents, st.currency), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     InfoRow(t(lang, "Método", "Método"), req.method)
-                    PaymentFieldsView(req, role, lang)
+                    PaymentFieldsView(req, if (isBank) Roles.BANK else role, lang)
                     if (req.details.isNotBlank()) Text(req.details, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (req.govBy.isNotBlank()) InfoRow(t(lang, "Gobierno", "Governo"), nameOf(req.govBy) + if (req.govReason.isNotBlank()) " · ${req.govReason}" else "")
                     if (req.bankBy.isNotBlank()) InfoRow(t(lang, "Banco", "Banco"), nameOf(req.bankBy) + if (req.bankReason.isNotBlank()) " · ${req.bankReason}" else "")
@@ -398,7 +466,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                             }
                         )
                     }
-                    if (role == Roles.GOVERNMENT && req.status == PaymentStatus.REQUESTED) {
+                    if (isGov && req.status == PaymentStatus.REQUESTED) {
                         Spacer(Modifier.height(8.dp))
                         PrimaryButton(
                             text = t(lang, "Aprobar", "Aprovar"),
@@ -442,7 +510,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                             }
                         )
                     }
-                    if (role == Roles.BANK && req.status == PaymentStatus.GOV_APPROVED) {
+                    if (isBank && req.status == PaymentStatus.GOV_APPROVED) {
                         Spacer(Modifier.height(8.dp))
                         PrimaryButton(
                             text = t(lang, "Validar", "Validar"),
@@ -486,7 +554,7 @@ fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
                             }
                         )
                     }
-                    if (role == Roles.BANK && req.status == PaymentStatus.READY) {
+                    if (isBank && req.status == PaymentStatus.READY) {
                         Spacer(Modifier.height(8.dp))
                         PrimaryButton(
                             text = t(lang, "Confirmar pago realizado", "Confirmar pagamento realizado"),

@@ -276,8 +276,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     private fun dualGovNoticeLocked(type: String): String? {
         val st = data.state ?: return null
         val me = localMemberLocked() ?: return null
-        if (me.role != Roles.GOVERNMENT) return null
-        if (st.members.count { it.role == Roles.GOVERNMENT && it.active } < 2) return null
+        if (!me.hasRole(Roles.GOVERNMENT)) return null
+        if (st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } < 2) return null
         if (type !in DUAL_GOV_REVIEW_TYPES) return null
         return if (data.language == "pt") {
             "Há 2 membros do Governo: este MVP registra a sua assinatura e o outro membro pode revisar no Histórico; a dupla assinatura automática virá numa próxima versão."
@@ -310,7 +310,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 when {
                     data.state == null -> "not_joined"
                     me == null -> "forbidden_or_status"
-                    me.role == Roles.OBSERVER -> "forbidden"
+                    !me.hasRole(Roles.GOVERNMENT) && !me.hasRole(Roles.BANK) && !me.hasRole(Roles.MINOR) -> "forbidden"
                     pinRequired && secrets?.pinHash.isNullOrBlank() -> "no_pin_set"
                     !pinRequired && data.approvalMode == "AUTO" -> {
                         auto = true
@@ -767,10 +767,10 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val st = data.state ?: return@withLock null to "not_joined"
         val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active }
             ?: return@withLock null to "forbidden_or_status"
-        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null to "forbidden_or_status"
+        if (!me.hasRole(Roles.GOVERNMENT) && !me.hasRole(Roles.BANK)) return@withLock null to "forbidden_or_status"
         if (role !in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR)) return@withLock null to "invalid_role"
-        if (me.role == Roles.BANK && role != Roles.OBSERVER && role != Roles.MINOR) return@withLock null to "forbidden_or_status"
-        if (role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) {
+        if (!me.hasRole(Roles.GOVERNMENT) && me.hasRole(Roles.BANK) && role != Roles.OBSERVER && role != Roles.MINOR) return@withLock null to "forbidden_or_status"
+        if (role == Roles.GOVERNMENT && st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } >= 2) {
             return@withLock null to "too_many_government"
         }
         val unsigned = Invite(
@@ -796,11 +796,11 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val st = data.state ?: return@withLock null to "not_joined"
         val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active }
             ?: return@withLock null to "forbidden_or_status"
-        if (me.role != Roles.GOVERNMENT && me.role != Roles.BANK) return@withLock null to "forbidden_or_status"
+        if (!me.hasRole(Roles.GOVERNMENT) && !me.hasRole(Roles.BANK)) return@withLock null to "forbidden_or_status"
         val target = st.members.firstOrNull { it.deviceId == memberId && it.active && !it.settled }
             ?: return@withLock null to "member_not_found"
         if (target.deviceId == me.deviceId) return@withLock null to "forbidden_or_status"
-        if (me.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@withLock null to "forbidden_or_status"
+        if (!me.hasRole(Roles.GOVERNMENT) && me.hasRole(Roles.BANK) && target.hasRole(Roles.GOVERNMENT)) return@withLock null to "forbidden_or_status"
         val unsigned = RecoveryGrant(
             grantId = newInviteId(),
             countryId = st.countryId,
@@ -849,8 +849,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 val id = data.identity ?: return@withLock "no_identity"
                 val sec = secrets ?: return@withLock "no_secrets"
                 val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@withLock "forbidden"
-                if (me.role != Roles.GOVERNMENT) return@withLock "forbidden"
-                val bank = st.members.firstOrNull { it.role == Roles.BANK && it.active }
+                if (!me.hasRole(Roles.GOVERNMENT)) return@withLock "forbidden"
+                val bank = st.members.firstOrNull { it.hasRole(Roles.BANK) && it.active && it.deviceId != me.deviceId }
                     ?: return@withLock "no_bank_member"
                 val now = System.currentTimeMillis()
                 val requestId = newEventId()
@@ -1425,9 +1425,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             if (Crypto.deviceIdFromSigPub(member.sigPubKey) != member.deviceId) return@runCatching
             if (member.role != invite.role) return@runCatching
             val inviter = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@runCatching
-            if (inviter.role != Roles.GOVERNMENT && inviter.role != Roles.BANK) return@runCatching
-            if (inviter.role == Roles.BANK && member.role != Roles.OBSERVER && member.role != Roles.MINOR) return@runCatching
-            if (member.role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } >= 2) return@runCatching
+            if (!inviter.hasRole(Roles.GOVERNMENT) && !inviter.hasRole(Roles.BANK)) return@runCatching
+            if (!inviter.hasRole(Roles.GOVERNMENT) && inviter.hasRole(Roles.BANK) && member.role != Roles.OBSERVER && member.role != Roles.MINOR) return@runCatching
+            if (member.role == Roles.GOVERNMENT && st.members.count { it.hasRole(Roles.GOVERNMENT) && it.active } >= 2) return@runCatching
             if (member.role == Roles.MINOR && (member.doc.isBlank() || member.username.isBlank() || member.name.isBlank())) return@runCatching
 
             val now = System.currentTimeMillis()
@@ -1497,12 +1497,12 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             if (incoming.sigPubKey != env.senderPubKey) return@runCatching
             if (Crypto.deviceIdFromSigPub(incoming.sigPubKey) != incoming.deviceId) return@runCatching
             val inviter = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@runCatching
-            if (inviter.role != Roles.GOVERNMENT && inviter.role != Roles.BANK) return@runCatching
+            if (!inviter.hasRole(Roles.GOVERNMENT) && !inviter.hasRole(Roles.BANK)) return@runCatching
             val target = st.members.firstOrNull { it.deviceId == grant.memberId && it.active && !it.settled }
                 ?: return@runCatching
             if (target.deviceId == inviter.deviceId) return@runCatching
             if (target.role != grant.memberRole) return@runCatching
-            if (inviter.role == Roles.BANK && target.role == Roles.GOVERNMENT) return@runCatching
+            if (!inviter.hasRole(Roles.GOVERNMENT) && inviter.hasRole(Roles.BANK) && target.hasRole(Roles.GOVERNMENT)) return@runCatching
             if (incoming.role != target.role) return@runCatching
             if (incoming.deviceId == target.deviceId) return@runCatching
             if (st.members.any { it.deviceId == incoming.deviceId }) return@runCatching
@@ -1564,7 +1564,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
 
     /** Bank answers a Government `state.request` with a private signed snapshot for that request only. */
     private fun handleStateRequestLocked(env: Envelope, payload: JsonObject, sender: Member) {
-        if (sender.role != Roles.GOVERNMENT) return
+        if (!sender.hasRole(Roles.GOVERNMENT)) return
         val st = data.state ?: return
         val id = data.identity ?: return
         val sec = secrets ?: return
@@ -1572,7 +1572,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val requestId = payload.stringField("requestId") ?: return
         if (targetId != id.deviceId) return
         val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return
-        if (me.role != Roles.BANK) return
+        if (!me.hasRole(Roles.BANK)) return
         runCatching {
             val now = System.currentTimeMillis()
             val snapshot = st.copy(
@@ -1607,7 +1607,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     private fun autoClosePendingMonthsLocked(): Boolean {
         val st = data.state ?: return false
         val me = localMemberLocked() ?: return false
-        if (me.role != Roles.BANK) return false
+        if (!me.hasRole(Roles.BANK)) return false
         if (lastInboxCount >= 100) return false
         val now = System.currentTimeMillis()
         val months = Reducer.pendingCloseMonths(st, now)
@@ -1631,7 +1631,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     private fun autoIssuePayrollLocked(): Boolean {
         val st = data.state ?: return false
         val me = localMemberLocked() ?: return false
-        if (me.role != Roles.BANK) return false
+        if (!me.hasRole(Roles.BANK)) return false
         if (lastInboxCount >= 100) return false
         val pending = Reducer.pendingPayroll(st).take(24)
         if (pending.isEmpty()) return false
@@ -1648,6 +1648,42 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             }
         }
         return sentAny
+    }
+
+    /** Starts the GitHub APK download in background when Government approved a newer version. */
+    private fun maybeStartApprovedUpdateLocked() {
+        val update = data.state?.approvedUpdate ?: return
+        val current = UpdateManager.currentVersionCode(appContext)
+        if (update.versionCode <= current) return
+        try {
+            UpdateManager.ensureDownloadScheduled(appContext, update, force = false)
+        } catch (_: Exception) {
+            // WorkManager may be unavailable; the next sync/foreground retries safely.
+        }
+    }
+
+    /** Reports this device's update status (signed event) so Government/Bank see who updated. */
+    private fun reportUpdateStatusLocked() {
+        val st = data.state ?: return
+        val approved = st.approvedUpdate ?: return
+        val id = data.identity ?: return
+        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return
+        if (!me.hasRole(Roles.GOVERNMENT) && !me.hasRole(Roles.BANK) && !me.hasRole(Roles.MINOR)) return
+        val current = UpdateManager.currentVersionCode(appContext)
+        val statusDetail = if (current >= approved.versionCode) "INSTALLED" to "" else UpdateManager.localStatus(appContext, approved.versionCode)
+        val prev = st.appUpdates[id.deviceId]
+        if (prev != null && prev.versionCode == approved.versionCode && prev.status == statusDetail.first &&
+            prev.detail == statusDetail.second && prev.versionName == approved.versionName
+        ) return
+        sendLocked(
+            "app.update.status",
+            jsonObj(
+                "versionCode" to approved.versionCode,
+                "versionName" to approved.versionName,
+                "status" to statusDetail.first,
+                "detail" to statusDetail.second
+            )
+        )
     }
 
     private suspend fun syncLocked() {
@@ -1679,6 +1715,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             if (err == null && autoIssuePayrollLocked()) {
                 err = flushOutboxLocked()
             }
+            if (err == null) maybeStartApprovedUpdateLocked()
+            if (err == null) reportUpdateStatusLocked()
+            if (err == null && data.events.any { !it.uploaded }) err = flushOutboxLocked()
             if (err == "server_down") {
                 relayStatus = RelayStatus.OFFLINE
                 lastError = "server_down"
@@ -1799,7 +1838,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             "payment.method.save", "payment.method.delete",
             "budget.approve", "cash.move",
             "minor.settle",
-            "rate.set", "member.role.set", "member.recover", "member.delete"
+            "rate.set", "member.role.set", "member.recover", "member.delete",
+            "app.update.approve", "app.update.cancel"
         )
 
         fun requiresPinFor(type: String, approvalMode: String): Boolean =

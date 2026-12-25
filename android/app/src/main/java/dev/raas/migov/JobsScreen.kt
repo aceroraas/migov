@@ -77,16 +77,19 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
     val myId = ui.identity?.deviceId ?: ""
     val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    val isGov = me?.hasRole(Roles.GOVERNMENT) == true
+    val isBank = me?.hasRole(Roles.BANK) == true
+    val isMinor = me?.hasRole(Roles.MINOR) == true
     if (!Roles.canSeeModule(role, "jobs")) return
     val month = Reducer.monthKey(System.currentTimeMillis(), st.timezone)
 
     var sectionId by remember { mutableStateOf<String?>(null) }
     var showGuide by remember { mutableStateOf(false) }
-    val availableSections = when (role) {
-        Roles.GOVERNMENT -> listOf(JobsSection.PUBLISH, JobsSection.REVIEW, JobsSection.ALL)
-        Roles.BANK -> listOf(JobsSection.PAYROLL, JobsSection.ALL)
-        Roles.MINOR -> listOf(JobsSection.MINE, JobsSection.OPEN)
-        else -> listOf(JobsSection.ALL)
+    val availableSections = buildList {
+        if (isGov) { add(JobsSection.PUBLISH); add(JobsSection.REVIEW); add(JobsSection.ALL) }
+        if (isBank) { add(JobsSection.PAYROLL); if (JobsSection.ALL !in this) add(JobsSection.ALL) }
+        if (isMinor) { add(JobsSection.MINE); add(JobsSection.OPEN) }
+        if (isEmpty()) add(JobsSection.ALL)
     }
     val section = availableSections.firstOrNull { it.id == sectionId }
     BackHandler(enabled = section != null) { sectionId = null }
@@ -116,7 +119,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                 )
             }
             item {
-                if (role == Roles.MINOR) {
+                if (isMinor) {
                     val availableJobs = jobs.filter { job ->
                         job.active && !job.cancelled && (
                             (job.open && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas) ||
@@ -339,6 +342,9 @@ private fun JobsListScreen(
     val myId = ui.identity?.deviceId ?: ""
     val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    val isGov = me?.hasRole(Roles.GOVERNMENT) == true
+    val isBank = me?.hasRole(Roles.BANK) == true
+    val isMinor = me?.hasRole(Roles.MINOR) == true
     val minorName = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val month = Reducer.monthKey(System.currentTimeMillis(), st.timezone)
     var localError by remember { mutableStateOf<String?>(null) }
@@ -395,7 +401,7 @@ private fun JobsListScreen(
         items(visibleJobs, key = { it.id }) { job ->
             val activeInstanceStatuses = setOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED)
             val myInstances = job.instances.filter { it.minorId == myId }
-            val canAccept = role == Roles.MINOR && me?.settled != true && job.active && !job.cancelled &&
+            val canAccept = isMinor && me?.settled != true && job.active && !job.cancelled &&
                 !(job.deadlineAt > 0 && System.currentTimeMillis() > job.deadlineAt) &&
                 (if (job.open) {
                     job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas &&
@@ -403,7 +409,7 @@ private fun JobsListScreen(
                 } else {
                     job.assigneeId == myId && myInstances.none { it.status != InstanceStatus.REJECTED }
                 })
-            val canCancel = role == Roles.GOVERNMENT && job.active && !job.cancelled &&
+            val canCancel = isGov && job.active && !job.cancelled &&
                 job.instances.none { it.status in activeInstanceStatuses }
 
             SectionCard {
@@ -449,7 +455,7 @@ private fun JobsListScreen(
                     Spacer(Modifier.height(4.dp))
                     Text(t(lang, "Límite: ", "Prazo: ") + fmtTime(job.deadlineAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (role == Roles.GOVERNMENT && job.committedCents > 0) {
+                if (isGov && job.committedCents > 0) {
                     Text(t(lang, "Comprometido: ", "Comprometido: ") + fmtMoney(job.committedCents, st.currency), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
 
@@ -491,7 +497,7 @@ private fun JobsListScreen(
                         if (inst.status == InstanceStatus.REJECTED && inst.confirmReason.isNotBlank()) {
                             Text(t(lang, "Motivo: ", "Motivo: ") + inst.confirmReason, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (role == Roles.MINOR && inst.minorId == myId && inst.status == InstanceStatus.ACCEPTED) {
+                        if (isMinor && inst.minorId == myId && inst.status == InstanceStatus.ACCEPTED) {
                             PrimaryButton(
                                 text = t(lang, "Completar entrega", "Concluir entrega"),
                                 onClick = {
@@ -518,7 +524,7 @@ private fun JobsListScreen(
                                 modifier = Modifier.padding(top = 6.dp)
                             )
                         }
-                        if (role == Roles.GOVERNMENT && inst.status == InstanceStatus.COMPLETED) {
+                        if (isGov && inst.status == InstanceStatus.COMPLETED) {
                             Spacer(Modifier.height(6.dp))
                             PrimaryButton(
                                 text = t(lang, "Confirmar entrega", "Confirmar entrega"),
@@ -556,7 +562,7 @@ private fun JobsListScreen(
                                 }
                             )
                         }
-                        if (role == Roles.GOVERNMENT && (inst.status == InstanceStatus.COMPLETED || inst.status == InstanceStatus.ACCEPTED)) {
+                        if (isGov && (inst.status == InstanceStatus.COMPLETED || inst.status == InstanceStatus.ACCEPTED)) {
                             Spacer(Modifier.height(4.dp))
                             SecondaryButton(
                                 text = t(lang, "Rechazar entrega", "Recusar entrega"),
@@ -583,7 +589,7 @@ private fun JobsListScreen(
                                 }
                             )
                         }
-                        if (role == Roles.BANK && inst.status == InstanceStatus.CONFIRMED) {
+                        if (isBank && inst.status == InstanceStatus.CONFIRMED) {
                             PrimaryButton(
                                 text = t(lang, "Pagar nómina", "Pagar folha"),
                                 onClick = {
@@ -607,7 +613,7 @@ private fun JobsListScreen(
                     }
                 }
 
-                if (role == Roles.MINOR && canAccept) {
+                if (isMinor && canAccept) {
                     PrimaryButton(
                         text = t(lang, "Aceptar trabajo", "Aceitar trabalho"),
                         onClick = {

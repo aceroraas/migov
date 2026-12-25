@@ -27,10 +27,22 @@ fun errorText(lang: String, code: String): String = when (code) {
     "duplicate_payment_field" -> t(lang, "Hay dos campos con la misma clave.", "Há dois campos com a mesma chave.")
     "too_many_photo_fields" -> t(lang, "Cada método puede tener como máximo un campo de foto.", "Cada método pode ter no máximo um campo de foto.")
     "method_not_found" -> t(lang, "Método de pago no encontrado.", "Método de pagamento não encontrado.")
+    "camera_permission" -> t(lang, "Permiso de cámara denegado; puedes adjuntar la foto desde la galería.", "Permissão de câmera negada; você pode anexar a foto da galeria.")
+    "camera_error" -> t(lang, "No se pudo abrir la cámara en este dispositivo.", "Não foi possível abrir a câmera neste aparelho.")
     "cannot_delete_self" -> t(lang, "No puedes borrar tu propia cuenta de miembro.", "Você não pode apagar sua própria conta de membro.")
     "missing_money_action" -> t(lang, "Indica qué hacer con el dinero del miembro.", "Indique o que fazer com o dinheiro do membro.")
     "invalid_money_action" -> t(lang, "Opción de dinero inválida.", "Opção de dinheiro inválida.")
     "member_has_pending" -> t(lang, "Ese miembro tiene pagos, transferencias, trabajos activos o multas abiertas. Resuélvelos antes de borrarlo.", "Esse membro tem pagamentos, transferências, trabalhos ativos ou multas abertas. Resolva antes de apagá-lo.")
+    "missing_versionCode" -> t(lang, "Falta el código de versión.", "Falta o código de versão.")
+    "missing_versionName" -> t(lang, "Falta el nombre de versión.", "Falta o nome da versão.")
+    "invalid_version" -> t(lang, "Versión inválida.", "Versão inválida.")
+    "missing_apkUrl" -> t(lang, "Falta la URL del APK en GitHub.", "Falta a URL do APK no GitHub.")
+    "invalid_apk_url" -> t(lang, "La URL del APK debe ser https://github.com/...", "A URL do APK deve ser https://github.com/...")
+    "missing_sha256" -> t(lang, "Falta el SHA-256 del APK.", "Falta o SHA-256 do APK.")
+    "invalid_sha256" -> t(lang, "SHA-256 inválido (64 hex).", "SHA-256 inválido (64 hex).")
+    "old_update_version" -> t(lang, "No puedes anunciar una versión menor a la ya anunciada.", "Não pode anunciar uma versão menor que a já anunciada.")
+    "no_update" -> t(lang, "No hay una actualización anunciada.", "Não há uma atualização anunciada.")
+    "missing_status" -> t(lang, "Falta el estado de la actualización.", "Falta o estado da atualização.")
     "pin_mismatch" -> t(lang, "Los PIN no coinciden.", "Os PINs não coincidem.")
     "invalid_invite_role" -> t(lang, "Esta invitación no es para el perfil elegido.", "Este convite não é para o perfil escolhido.")
     "invalid_age" -> t(lang, "Escribe una edad válida (1 a 17).", "Digite uma idade válida (1 a 17).")
@@ -93,6 +105,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "last_government" -> t(lang, "Debe quedar al menos un miembro de Gobierno.", "Deve ficar pelo menos um membro do Governo.")
     "too_many_government" -> t(lang, "Ya hay 2 Gobiernos activos.", "Já há 2 Governos ativos.")
     "same_role" -> t(lang, "El miembro ya tiene ese rol.", "O membro já tem esse papel.")
+    "invalid_role_combination" -> t(lang, "Combinación de roles inválida. Solo Gobierno + Banco se pueden juntar.", "Combinação de papéis inválida. Só Governo + Banco podem ser juntados.")
     "invalid_name" -> t(lang, "Escribe un nombre válido (máx. 80 caracteres).", "Digite um nome válido (máx. 80 caracteres).")
     "duplicate_username" -> t(lang, "Ese usuario ya lo usa otro menor.", "Esse usuário já é usado por outro menor.")
     "duplicate_doc" -> t(lang, "Ese documento ficticio ya lo usa otro menor.", "Esse documento fictício já é usado por outro menor.")
@@ -174,6 +187,13 @@ fun errorText(lang: String, code: String): String = when (code) {
     "inbox_failed" -> t(lang, "No se pudo leer el buzón.", "Não foi possível ler a caixa de entrada.")
     else -> t(lang, "No se pudo completar la acción ($code).", "Não foi possível concluir a ação ($code).")
 }
+
+fun roleSetName(lang: String, roles: Set<String>): String = when {
+    Roles.GOVERNMENT in roles && Roles.BANK in roles -> t(lang, "Gobierno + Banco", "Governo + Banco")
+    else -> roleName(lang, primaryRoleFor(roles))
+}
+
+fun memberRoleName(lang: String, member: Member): String = roleSetName(lang, member.effectiveRoles())
 
 fun roleName(lang: String, role: String): String = when (role) {
     Roles.GOVERNMENT -> t(lang, "Gobierno", "Governo")

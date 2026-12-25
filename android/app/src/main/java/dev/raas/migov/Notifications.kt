@@ -20,7 +20,9 @@ import java.util.concurrent.atomic.AtomicInteger
 object Notifier {
     const val CHANNEL_SYNC = "migov_sync"
     const val CHANNEL_ALERTS = "migov_alerts"
+    const val CHANNEL_UPDATES = "migov_updates"
     const val SERVICE_NOTIF_ID = 7001
+    const val UPDATE_NOTIF_ID = 7002
     private val nextId = AtomicInteger(7100)
 
     fun ensureChannels(context: Context) {
@@ -41,8 +43,16 @@ object Notifier {
         ).apply {
             description = "Avisos de pagos, multas, trabajos, caja y cambios del país."
         }
+        val updates = NotificationChannel(
+            CHANNEL_UPDATES,
+            "MIGOV · actualizaciones",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Avisos de nuevas versiones aprobadas por Gobierno."
+        }
         nm.createNotificationChannel(sync)
         nm.createNotificationChannel(alerts)
+        nm.createNotificationChannel(updates)
     }
 
     private fun openApp(context: Context): PendingIntent {

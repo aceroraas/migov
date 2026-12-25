@@ -25,6 +25,8 @@ object Roles {
         "payment.method.save", "payment.method.delete",
         "transfer.execute", "transfer.reject",
         "rate.set", "cash.move", "month.close", "minor.settle" -> setOf(BANK)
+        "app.update.approve", "app.update.cancel" -> setOf(GOVERNMENT)
+        "app.update.status" -> setOf(GOVERNMENT, BANK, MINOR)
         else -> null
     }
 
@@ -43,6 +45,12 @@ object Roles {
     }
 
     fun canSeeModule(role: String, module: String): Boolean = module in modulesFor(role)
+
+    /** Union of module visibility for a member with one or several roles (e.g. Government + Bank). */
+    fun modulesForRoles(roles: Set<String>): List<String> {
+        val all = listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
+        return all.filter { module -> roles.any { canSeeModule(it, module) } }
+    }
 
     fun isReadOnly(role: String): Boolean = role == OBSERVER
 }
@@ -81,6 +89,7 @@ object PaymentStatus {
 data class Member(
     val deviceId: String,
     val name: String,
+    /** Primary role (kept for compatibility): GOVERNMENT wins when roles includes Government + Bank. */
     val role: String,
     val sigPubKey: String,
     val encPubKey: String,
@@ -90,8 +99,38 @@ data class Member(
     val avatar: String = "",
     val joinedAt: Long = 0,
     val active: Boolean = true,
-    val settled: Boolean = false
+    val settled: Boolean = false,
+    /** Optional extra full role set; empty means just [role]. Only GOVERNMENT+BANK is combinable. */
+    val roles: List<String> = emptyList()
 )
+
+val COMBINED_GOV_BANK: Set<String> = setOf(Roles.GOVERNMENT, Roles.BANK)
+val ALLOWED_ROLE_SETS: List<Set<String>> = listOf(
+    setOf(Roles.GOVERNMENT),
+    setOf(Roles.BANK),
+    setOf(Roles.OBSERVER),
+    setOf(Roles.MINOR),
+    COMBINED_GOV_BANK
+)
+
+fun Member.effectiveRoles(): Set<String> {
+    val base = if (roles.isEmpty()) listOf(role) else roles + role
+    return base.filter { it in listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR) }.toSet().ifEmpty { setOf(role) }
+}
+
+fun Member.hasRole(role: String): Boolean = role in effectiveRoles()
+
+fun primaryRoleFor(roles: Set<String>): String = when {
+    Roles.GOVERNMENT in roles -> Roles.GOVERNMENT
+    Roles.BANK in roles -> Roles.BANK
+    Roles.OBSERVER in roles -> Roles.OBSERVER
+    else -> Roles.MINOR
+}
+
+fun canonicalRoleList(roles: Set<String>): List<String> = when {
+    roles == COMBINED_GOV_BANK -> listOf(Roles.GOVERNMENT, Roles.BANK)
+    else -> listOf(primaryRoleFor(roles))
+}
 
 @Serializable
 data class JobInstance(
@@ -311,6 +350,27 @@ data class LedgerEntry(
 )
 
 @Serializable
+data class ApprovedUpdate(
+    val versionCode: Long,
+    val versionName: String,
+    val apkUrl: String,
+    val sha256: String,
+    val required: Boolean = false,
+    val notes: String = "",
+    val approvedBy: String = "",
+    val approvedAt: Long = 0
+)
+
+@Serializable
+data class AppUpdateReport(
+    val versionCode: Long = 0,
+    val versionName: String = "",
+    val status: String = "UNKNOWN", // DOWNLOADING | READY | INSTALLED | FAILED
+    val detail: String = "",
+    val updatedAt: Long = 0
+)
+
+@Serializable
 data class CountryState(
     val schemaVersion: Int = 1,
     val countryId: String,
@@ -336,6 +396,8 @@ data class CountryState(
     val inflationReviewAt: Long = 0,
     val goodCitizenEnabled: Boolean = false,
     val paymentMethods: List<PaymentMethod> = defaultPaymentMethods(),
+    val approvedUpdate: ApprovedUpdate? = null,
+    val appUpdates: Map<String, AppUpdateReport> = emptyMap(),
     val jobs: List<Job> = emptyList(),
     val fines: List<Fine> = emptyList(),
     val paymentRequests: List<PaymentRequest> = emptyList(),

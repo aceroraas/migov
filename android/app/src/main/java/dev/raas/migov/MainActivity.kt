@@ -14,8 +14,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
@@ -60,7 +62,16 @@ fun MigovRoot(repo: Repository) {
                 ui.locked -> LockScreen(ui, repo, lang)
                 ui.identity == null -> OnboardingScreen(ui, repo, lang)
                 ui.state == null -> WaitingJoinScreen(ui, repo, lang)
-                else -> MainScreen(ui, repo, lang)
+                else -> {
+                    val context = LocalContext.current
+                    val approved = ui.state?.approvedUpdate
+                    val currentCode = remember(approved?.versionCode) { UpdateManager.currentVersionCode(context) }
+                    if (approved != null && approved.required && currentCode < approved.versionCode) {
+                        UpdateRequiredScreen(ui, repo, lang)
+                    } else {
+                        MainScreen(ui, repo, lang)
+                    }
+                }
             }
         }
     }

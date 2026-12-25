@@ -16,6 +16,9 @@ data class Envelope(
     val type: String,
     val recipients: List<String>,
     val payloads: Map<String, String>,
+    // SHA-256 (hex) of each recipient's ciphertext, signed so a trimmed inbox envelope
+    // (relay only delivers the recipient's own payload) can still verify the signature.
+    val payloadHashes: Map<String, String> = emptyMap(),
     val signature: String = "",
     val serverSeq: Long? = null
 )
@@ -84,7 +87,7 @@ fun registerSigningString(deviceId: String, countryId: String, sigPubKey: String
 fun envelopeSigningString(env: Envelope): String {
     val recipients = env.recipients.sorted()
     val lines = mutableListOf(
-        "migov-envelope-v1",
+        "migov-envelope-v2",
         env.eventId,
         env.countryId,
         env.senderDeviceId,
@@ -95,7 +98,7 @@ fun envelopeSigningString(env: Envelope): String {
         recipients.joinToString(",")
     )
     if (recipients.isNotEmpty()) {
-        lines += recipients.joinToString("\n") { "$it:${env.payloads[it] ?: ""}" }
+        lines += recipients.joinToString("\n") { "$it:${env.payloadHashes[it] ?: ""}" }
     }
     return lines.joinToString("\n")
 }
@@ -106,12 +109,17 @@ fun payloadAad(eventId: String, countryId: String, senderDeviceId: String, type:
 fun signEnvelope(env: Envelope, sigSeed: ByteArray): Envelope =
     env.copy(signature = Crypto.b64(Crypto.signEd25519(sigSeed, envelopeSigningString(env).toByteArray(Charsets.UTF_8))))
 
-fun verifyEnvelopeSignature(env: Envelope): Boolean = try {
-    val pub = Crypto.unb64(env.senderPubKey)
-    val signature = Crypto.unb64(env.signature)
-    Crypto.verifyEd25519(pub, signature, envelopeSigningString(env).toByteArray(Charsets.UTF_8))
-} catch (e: Exception) {
-    false
+fun verifyEnvelopeSignature(env: Envelope): Boolean {
+    return try {
+        if (env.recipients.isEmpty() || env.payloadHashes.size != env.recipients.size) return false
+        if (env.recipients.any { it !in env.payloadHashes || env.payloadHashes[it]?.length != 64 }) return false
+        if (env.payloads.isEmpty() || env.payloads.any { (id, box) -> env.payloadHashes[id] != Crypto.sha256Hex(Crypto.unb64(box)) }) return false
+        val pub = Crypto.unb64(env.senderPubKey)
+        val signature = Crypto.unb64(env.signature)
+        Crypto.verifyEd25519(pub, signature, envelopeSigningString(env).toByteArray(Charsets.UTF_8))
+    } catch (e: Exception) {
+        false
+    }
 }
 
 fun buildEnvelope(
@@ -132,6 +140,7 @@ fun buildEnvelope(
     val payloads = recipients.associateWith { recipient ->
         Crypto.encryptPayload(plaintext, Crypto.unb64(recipientEncPubs.getValue(recipient)), aad)
     }
+    val payloadHashes = payloads.mapValues { (_, box) -> Crypto.sha256Hex(Crypto.unb64(box)) }
     return signEnvelope(
         Envelope(
             eventId = eventId,
@@ -142,7 +151,8 @@ fun buildEnvelope(
             seq = seq,
             type = type,
             recipients = recipients,
-            payloads = payloads
+            payloads = payloads,
+            payloadHashes = payloadHashes
         ),
         sigSeed
     )

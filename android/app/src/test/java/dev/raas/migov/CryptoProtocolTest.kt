@@ -120,9 +120,10 @@ class CryptoProtocolTest {
             type = "job.publish",
             recipients = listOf("dB", "dA"), // deliberately unsorted
             payloads = mapOf("dA" to "pA", "dB" to "pB"),
+            payloadHashes = mapOf("dA" to "hashA", "dB" to "hashB"),
             signature = "sig"
         )
-        val expected = "migov-envelope-v1\n" +
+        val expected = "migov-envelope-v2\n" +
             "e1\n" +
             "MIG-AAA\n" +
             "dev1\n" +
@@ -131,8 +132,8 @@ class CryptoProtocolTest {
             "2\n" +
             "job.publish\n" +
             "dA,dB\n" +
-            "dA:pA\n" +
-            "dB:pB"
+            "dA:hashA\n" +
+            "dB:hashB"
         assertEquals(expected, envelopeSigningString(env))
     }
 
@@ -179,6 +180,38 @@ class CryptoProtocolTest {
         val sig = Crypto.unb64(env.signature)
         sig[0] = (sig[0].toInt() xor 0x01).toByte()
         assertFalse(verifyEnvelopeSignature(env.copy(signature = Crypto.b64(sig))))
+    }
+
+    @Test
+    fun relayTrimmedEnvelopeStillVerifiesAndDecrypts() {
+        val sigSeed = Crypto.randomBytes(32)
+        val sigPubB64 = Crypto.b64(Crypto.ed25519PublicFromSeed(sigSeed))
+        val privA = Crypto.randomBytes(32)
+        val privB = Crypto.randomBytes(32)
+        val pubA = Crypto.b64(Crypto.x25519PublicFromPrivate(privA))
+        val pubB = Crypto.b64(Crypto.x25519PublicFromPrivate(privB))
+        val payloadJson = """{"direction":"IN","amountCents":10000,"reason":"Ingreso prueba"}"""
+        val env = buildEnvelope(
+            eventId = newEventId(),
+            countryId = "MIG-TEST",
+            senderDeviceId = "dev-bank",
+            sigSeed = sigSeed,
+            sigPubB64 = sigPubB64,
+            seq = 1L,
+            type = "cash.move",
+            payloadJson = payloadJson,
+            recipientEncPubs = linkedMapOf("dev-bank" to pubA, "dev-gov" to pubB),
+            createdAt = 1_766_510_000_000L
+        )
+        // Relay inbox only delivers the requesting device's ciphertext; it keeps recipients list.
+        val trimmed = env.copy(payloads = mapOf("dev-gov" to env.payloads.getValue("dev-gov")))
+        assertTrue("trimmed envelope must keep a valid sender signature", verifyEnvelopeSignature(trimmed))
+        assertEquals(payloadJson, decryptEnvelopePayload(trimmed, "dev-gov", Crypto.b64(privB), pubB))
+        // Tampering with the delivered ciphertext or its signed hash must fail verification.
+        val box = Crypto.unb64(trimmed.payloads.getValue("dev-gov"))
+        box[box.size - 1] = (box[box.size - 1].toInt() xor 0x01).toByte()
+        assertFalse(verifyEnvelopeSignature(trimmed.copy(payloads = mapOf("dev-gov" to Crypto.b64(box)))))
+        assertFalse(verifyEnvelopeSignature(trimmed.copy(payloadHashes = trimmed.payloadHashes + ("dev-gov" to "0".repeat(64)))))
     }
 
     @Test

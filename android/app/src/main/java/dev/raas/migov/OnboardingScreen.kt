@@ -908,7 +908,7 @@ fun WaitingJoinScreen(ui: UiState, repo: Repository, lang: String) {
             }
             if (ui.relayStatus == RelayStatus.OFFLINE) {
                 Spacer(Modifier.height(8.dp))
-                OfflineBanner(lang)
+                OfflineBanner(lang, ui.pendingOutboxCount)
             }
             if (ui.flash != null) {
                 Spacer(Modifier.height(8.dp))

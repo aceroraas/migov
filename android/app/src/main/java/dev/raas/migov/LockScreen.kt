@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 
 @Composable
 private fun PinKey(modifier: Modifier = Modifier, onClick: () -> Unit, content: @Composable () -> Unit) {
@@ -53,13 +54,23 @@ fun LockScreen(ui: UiState, repo: Repository, lang: String) {
     val id = ui.identity
     var pin by remember { mutableStateOf("") }
     var confirmReset by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    val remainingSec = ((ui.pinLockedUntil - nowMs + 999L) / 1000L).coerceAtLeast(0L)
+    LaunchedEffect(ui.pinLockedUntil) {
+        nowMs = System.currentTimeMillis()
+        while (ui.pinLockedUntil > System.currentTimeMillis()) {
+            delay(250)
+            nowMs = System.currentTimeMillis()
+        }
+        nowMs = System.currentTimeMillis()
+    }
 
     LaunchedEffect(ui.pinError) {
         if (ui.pinError) pin = ""
     }
 
     fun push(digit: String) {
-        if (pin.length >= 4) return
+        if (remainingSec > 0L || pin.length >= 4) return
         repo.clearPinError()
         val next = pin + digit
         pin = next
@@ -98,8 +109,20 @@ fun LockScreen(ui: UiState, repo: Repository, lang: String) {
             Spacer(Modifier.height(24.dp))
             PinDots(pin.length)
             Spacer(Modifier.height(12.dp))
-            Box(Modifier.height(24.dp), contentAlignment = Alignment.Center) {
-                if (ui.pinError) {
+            Box(Modifier.height(36.dp), contentAlignment = Alignment.Center) {
+                if (remainingSec > 0L) {
+                    Text(
+                        t(
+                            lang,
+                            "PIN bloqueado por demasiados intentos. Espera ${remainingSec} s.",
+                            "PIN bloqueado por muitas tentativas. Aguarde ${remainingSec} s."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                } else if (ui.pinError) {
                     Text(
                         errorText(lang, "wrong_pin"),
                         style = MaterialTheme.typography.bodySmall,

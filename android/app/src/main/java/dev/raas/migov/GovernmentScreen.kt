@@ -53,6 +53,9 @@ private fun govGuide(lang: String): List<String> = listOf(
 @Composable
 fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
+    val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId && it.active }
+    val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "gov")) return
     val now = System.currentTimeMillis()
     val currentMonth = Reducer.monthKey(now, st.timezone)
     val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }

@@ -80,6 +80,9 @@ private fun fmtClock(ms: Long): String = try {
 @Composable
 fun LedgerScreen(ui: UiState, lang: String) {
     val st = ui.state ?: return
+    val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId && it.active }
+    val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "ledger")) return
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val entries = remember(st.ledger) { st.ledger.takeLast(300).reversed() }
     val grouped = remember(entries) { entries.groupBy { fmtDate(it.at) } }

@@ -15,6 +15,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "missing_fields" -> t(lang, "Completa los campos obligatorios.", "Preencha os campos obrigatórios.")
     "invalid_pin" -> t(lang, "El PIN debe tener 4 dígitos.", "O PIN deve ter 4 dígitos.")
     "wrong_pin" -> t(lang, "PIN incorrecto. Inténtalo de nuevo.", "PIN incorreto. Tente novamente.")
+    "pin_locked" -> t(lang, "Demasiados intentos fallidos: PIN bloqueado temporalmente. Espera un minuto.", "Muitas tentativas falhas: PIN bloqueado temporariamente. Aguarde um minuto.")
     "pin_mismatch" -> t(lang, "Los PIN no coinciden.", "Os PINs não coincidem.")
     "invalid_invite_role" -> t(lang, "Esta invitación no es para el perfil elegido.", "Este convite não é para o perfil escolhido.")
     "invalid_age" -> t(lang, "Escribe una edad válida (1 a 17).", "Digite uma idade válida (1 a 17).")

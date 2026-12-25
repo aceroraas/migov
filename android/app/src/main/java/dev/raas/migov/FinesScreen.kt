@@ -59,8 +59,9 @@ private fun fineTone(status: String): Tone = when (status) {
 fun FinesScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val myId = ui.identity?.deviceId ?: ""
-    val me = st.members.firstOrNull { it.deviceId == myId }
+    val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "fines")) return
     val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
 

@@ -81,6 +81,16 @@ func doReq(t *testing.T, method, url, token string, body any) (*http.Response, m
 	return resp, out
 }
 
+func hashesFor(payloads map[string]string) map[string]string {
+	out := make(map[string]string, len(payloads))
+	for k, v := range payloads {
+		raw, _ := base64.StdEncoding.DecodeString(v)
+		sum := sha256.Sum256(raw)
+		out[k] = hex.EncodeToString(sum[:])
+	}
+	return out
+}
+
 func TestRelayFlow(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenStore(filepath.Join(dir, "relay.db"))
@@ -97,6 +107,10 @@ func TestRelayFlow(t *testing.T) {
 	b := makeDevice(t, ts, "MIG-TEST")
 
 	// Build and sign an event from A to B and A.
+	payloads := map[string]string{
+		a.deviceID: base64.StdEncoding.EncodeToString([]byte("hello-a")),
+		b.deviceID: base64.StdEncoding.EncodeToString([]byte("hello-b")),
+	}
 	ev := Envelope{
 		EventID:        "evt-00000001",
 		CountryID:      "MIG-TEST",
@@ -106,10 +120,8 @@ func TestRelayFlow(t *testing.T) {
 		Seq:            1,
 		Type:           "test.ping",
 		Recipients:     []string{a.deviceID, b.deviceID},
-		Payloads: map[string]string{
-			a.deviceID: base64.StdEncoding.EncodeToString([]byte("hello-a")),
-			b.deviceID: base64.StdEncoding.EncodeToString([]byte("hello-b")),
-		},
+		Payloads:       payloads,
+		PayloadHashes:  hashesFor(payloads),
 	}
 	priv := ed25519.NewKeyFromSeed(a.privateKeySeed)
 	ev.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(envelopeSigningString(&ev))))
@@ -138,9 +150,21 @@ func TestRelayFlow(t *testing.T) {
 		t.Fatalf("expected 1 event, got %d", len(events))
 	}
 	got := events[0].(map[string]any)
-	payloads := got["payloads"].(map[string]any)
-	if len(payloads) != 1 || payloads[b.deviceID] == nil {
-		t.Fatalf("inbox leaked payloads: %v", payloads)
+	gotPayloads := got["payloads"].(map[string]any)
+	if len(gotPayloads) != 1 || gotPayloads[b.deviceID] == nil {
+		t.Fatalf("inbox leaked payloads: %v", gotPayloads)
+	}
+	// The trimmed envelope must still carry all signed hashes and verify.
+	rawGot, _ := json.Marshal(got)
+	var inboxEnv Envelope
+	if err := json.Unmarshal(rawGot, &inboxEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(inboxEnv.PayloadHashes) != 2 {
+		t.Fatalf("inbox dropped payload hashes: %v", inboxEnv.PayloadHashes)
+	}
+	if err := verifyEd25519(inboxEnv.SenderPubKey, inboxEnv.Signature, envelopeSigningString(&inboxEnv)); err != nil {
+		t.Fatalf("trimmed envelope signature no longer verifies: %v", err)
 	}
 
 	// Ack removes it; B no longer sees it.
@@ -172,6 +196,7 @@ func TestRejectsBadSignature(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	a := makeDevice(t, ts, "MIG-BAD")
+	badPayloads := map[string]string{a.deviceID: base64.StdEncoding.EncodeToString([]byte("x"))}
 	ev := Envelope{
 		EventID:        "evt-bad-0001",
 		CountryID:      "MIG-BAD",
@@ -181,7 +206,8 @@ func TestRejectsBadSignature(t *testing.T) {
 		Seq:            1,
 		Type:           "test.ping",
 		Recipients:     []string{a.deviceID},
-		Payloads:       map[string]string{a.deviceID: base64.StdEncoding.EncodeToString([]byte("x"))},
+		Payloads:       badPayloads,
+		PayloadHashes:  hashesFor(badPayloads),
 		Signature:      base64.StdEncoding.EncodeToString(make([]byte, 64)),
 	}
 	resp, _ := doReq(t, "POST", ts.URL+"/v1/events", a.token, ev)

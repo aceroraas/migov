@@ -48,32 +48,66 @@ import kotlinx.coroutines.delay
 
 data class TabSpec(val id: String, val label: String, val icon: ImageVector)
 
+private fun tabSpecFor(role: String, id: String, lang: String): TabSpec? {
+    val icon = when (id) {
+        "home" -> Icons.Default.Home
+        "jobs" -> Icons.Default.Build
+        "fines" -> Icons.Default.Warning
+        "payments" -> Icons.AutoMirrored.Filled.Send
+        "transfers" -> Icons.Default.SwapHoriz
+        "bank" -> Icons.Default.AccountBalance
+        "gov" -> Icons.Default.AccountBalanceWallet
+        "members" -> Icons.Default.Groups
+        "ledger" -> Icons.AutoMirrored.Filled.List
+        "settings" -> Icons.Default.Settings
+        else -> return null
+    }
+    val label = when {
+        role == Roles.BANK && id == "home" -> t(lang, "Saldos", "Saldos")
+        role == Roles.BANK && id == "bank" -> t(lang, "Caja", "Caixa")
+        role == Roles.BANK && id == "jobs" -> t(lang, "Nómina", "Folha")
+        role == Roles.BANK && id == "transfers" -> t(lang, "Transferir", "Transferir")
+        role == Roles.MINOR && id == "home" -> t(lang, "Mi saldo", "Meu saldo")
+        role == Roles.MINOR && id == "fines" -> t(lang, "Mis multas", "Minhas multas")
+        role == Roles.MINOR && id == "payments" -> t(lang, "Pedir pago", "Pedir pagamento")
+        else -> when (id) {
+            "home" -> t(lang, "Inicio", "Início")
+            "jobs" -> t(lang, "Trabajos", "Trabalhos")
+            "fines" -> t(lang, "Multas", "Multas")
+            "payments" -> t(lang, "Pagos", "Pagamentos")
+            "transfers" -> t(lang, "Transferir", "Transferir")
+            "bank" -> t(lang, "Banco", "Banco")
+            "gov" -> t(lang, "Gobierno", "Governo")
+            "members" -> t(lang, "Miembros", "Membros")
+            "ledger" -> t(lang, "Historial", "Histórico")
+            "settings" -> t(lang, "Ajustes", "Ajustes")
+            else -> id
+        }
+    }
+    return TabSpec(id, label, icon)
+}
+
+/** Navigation is built exclusively from modulesFor(role); no screen has its own tab list. */
+fun tabsForRole(role: String, lang: String): List<TabSpec> =
+    modulesFor(role).mapNotNull { tabSpecFor(role, it, lang) }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
-    val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId }
-    val role = me?.role ?: ui.identity?.role ?: Roles.OBSERVER
+    val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId && it.active }
+    val role = me?.role ?: Roles.OBSERVER
 
     val readOnly = Roles.isReadOnly(role)
-    val allTabs = listOf(
-        TabSpec("home", t(lang, "Inicio", "Início"), Icons.Default.Home),
-        TabSpec("jobs", t(lang, "Trabajos", "Trabalhos"), Icons.Default.Build),
-        TabSpec("fines", t(lang, "Multas", "Multas"), Icons.Default.Warning),
-        TabSpec("payments", t(lang, "Pagos", "Pagamentos"), Icons.AutoMirrored.Filled.Send),
-        TabSpec("transfers", t(lang, "Transferir", "Transferir"), Icons.Default.SwapHoriz),
-        TabSpec("bank", t(lang, "Banco", "Banco"), Icons.Default.AccountBalance),
-        TabSpec("gov", t(lang, "Gobierno", "Governo"), Icons.Default.AccountBalanceWallet),
-        TabSpec("members", t(lang, "Miembros", "Membros"), Icons.Default.Groups),
-        TabSpec("ledger", t(lang, "Historial", "Histórico"), Icons.AutoMirrored.Filled.List),
-        TabSpec("settings", t(lang, "Ajustes", "Ajustes"), Icons.Default.Settings)
-    )
-    val tabs = allTabs.filter { Roles.canSeeModule(role, it.id) }
-    var selectedId by rememberSaveable { mutableStateOf("home") }
+    val tabs = tabsForRole(role, lang)
+    var selectedId by rememberSaveable { mutableStateOf(tabs.firstOrNull()?.id ?: "home") }
     LaunchedEffect(role) {
-        if (tabs.none { it.id == selectedId }) selectedId = "home"
+        if (tabs.none { it.id == selectedId }) selectedId = tabs.firstOrNull()?.id ?: "home"
     }
-    val selectedIndex = tabs.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
+    // Direct-route guard: even if selectedId was restored from an old role, only allowed modules render.
+    val effectiveId = selectedId.takeIf { id -> Roles.canSeeModule(role, id) && tabs.any { it.id == id } }
+        ?: tabs.firstOrNull()?.id ?: "home"
+    val selectedIndex = tabs.indexOfFirst { it.id == effectiveId }.coerceAtLeast(0)
 
     LaunchedEffect(ui.flash, ui.flashOk) {
         if (ui.flash != null && ui.flashOk) {
@@ -124,7 +158,7 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
-            if (ui.relayStatus == RelayStatus.OFFLINE) OfflineBanner(lang)
+            if (ui.relayStatus == RelayStatus.OFFLINE) OfflineBanner(lang, ui.pendingOutboxCount)
             if (ui.flash != null) FlashBanner(ui.flash, ui.flashOk, lang) { repo.clearFlash() }
             if (ui.lastError != null && ui.lastError != "server_down" && ui.flash == null) {
                 Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
@@ -176,7 +210,7 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
             Box(Modifier.fillMaxWidth().weight(1f)) {
-                when (selectedId) {
+                when (effectiveId) {
                     "home" -> HomeScreen(ui, lang)
                     "jobs" -> JobsScreen(ui, repo, lang)
                     "fines" -> FinesScreen(ui, repo, lang)
@@ -198,7 +232,7 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
             pending = pc,
             lang = lang,
             pinRequired = ui.data.approvalMode == "PIN",
-            wrongPin = ui.flash == "wrong_pin" && !ui.flashOk,
+            pinErrorCode = ui.flash?.takeIf { !ui.flashOk && (it == "wrong_pin" || it == "pin_locked") },
             onConfirm = { pin -> repo.confirmPendingChange(pin) },
             onCancel = { repo.cancelPendingChange() }
         )

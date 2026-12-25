@@ -9,6 +9,7 @@ Paquete `dev.raas.migov`.
 - `Models.kt`: clases `@Serializable` de estado y payloads; `Roles.canSeeModule` / `Roles.isReadOnly` (visibilidad por rol).
 - `Reducer.kt`: `object Reducer` + helpers de cálculo monetario/cobertura, cierre y `pendingCloseMonths`.
 - `Invite.kt`: `Invite` (`migov1:`) y `RecoveryGrant` (`migovr1:`), firma/verificación/encode/decode.
+- `Protocol.kt`: sobre v2 con `payloadHashes` firmados; el receptor verifica el hash de su ciphertext aunque el relay recorte los demás payloads.
 - `Repository.kt`: estado de UI, outbox/sync, política local de aprobación (`CONFIRM`/`PIN`/`AUTO`), invitación/recuperación y auto-cierre del Banco.
 - `Storage.kt`: `AppData` persistido (identidad, eventos, guías vistas, `approvalMode`, `usedRecoveryIds`, `expectedInviterId`…).
 - `ReducerTest.kt`: pruebas JUnit de las reglas críticas, roles, recuperación, presupuesto y cierre.
@@ -138,11 +139,11 @@ Todas `@Serializable` con valores por defecto para tolerar evolución. Enums com
 | Rol | Módulos visibles | Acciones |
 | --- | --- | --- |
 | `GOVERNMENT` | Todos | Todas las de Gobierno + lectura del resto |
-| `BANK` | `home, bank, jobs, fines, payments, transfers, members, ledger, settings` | Caja, tasa, nómina, cobros de multas, validar/pagar, ejecutar transferencias, cierre, liquidación 18, invitar Observadores/Menores |
+| `BANK` | `home` (Saldos), `bank` (Caja), `jobs` (Nómina), `transfers` (Transferir), `settings` | Caja, tasa, presupuesto, cierre, liquidación 18, nómina, pagos por liquidar (en Caja), ejecutar transferencias. No ve multas, miembros, historial ni Gobierno |
 | `OBSERVER` | `home, members, ledger, settings` | Solo lectura (`Roles.isReadOnly`): totales agregados de caja/presupuesto, sin jobs/multas/pagos/transferencias ni botones de acción |
-| `MINOR` | `home, jobs, fines, payments, transfers, settings` | Aceptar/entregar trabajos, multas propias, pedir pagos, transferir |
+| `MINOR` | `home` (Mi saldo), `jobs`, `fines` (Mis multas), `payments` (Pedir pago), `transfers`, `settings` | Aceptar/entregar trabajos, multas propias, pedir pagos, transferir |
 
-El reducer sigue siendo la autoridad final: aunque la UI muestre un módulo, toda mutación valida el rol del autor.
+La navegación se arma con `modulesFor(role)` (alias de `Roles.modulesFor`); cada pantalla sensible vuelve a comprobar `Roles.canSeeModule(role, módulo)` al abrir y no renderiza si no corresponde. El reducer sigue siendo la autoridad final: `Roles.rolesForEvent(type)` define la regla dura de qué rol puede crear cada tipo de evento, y se aplica en el reducer de cada dispositivo antes de despachar el handler (el relay no ve el tipo de regla ni el rol porque los payloads están cifrados).
 
 ## Interfaz del reducer
 

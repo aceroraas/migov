@@ -60,8 +60,9 @@ private fun paymentTone(status: String): Tone = when (status) {
 fun PaymentsScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val myId = ui.identity?.deviceId ?: ""
-    val me = st.members.firstOrNull { it.deviceId == myId }
+    val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "payments")) return
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val activeMethods = st.paymentMethods.filter { it.active }.map { it.name }
 

@@ -9,24 +9,44 @@ object Roles {
     const val OBSERVER = "OBSERVER"
     const val MINOR = "MINOR"
 
-    /**
-     * Role-based module visibility:
-     * - Government: every module.
-     * - Bank: its own Bank module plus shared economy modules (read/write only where its role acts).
-     * - Observer: read-only audit view of the country: Home, Members, Ledger and Settings only;
-     *   no jobs, fines, payments or transfers, and no write actions (aggregate cash/budget only).
-     * - Minor: personal economy modules only (no Members, no general Ledger, no authority tabs).
-     */
-    fun canSeeModule(role: String, module: String): Boolean = when (role) {
-        GOVERNMENT -> true
-        BANK -> module in setOf("home", "bank", "jobs", "fines", "payments", "transfers", "members", "ledger", "settings")
-        OBSERVER -> module in setOf("home", "members", "ledger", "settings")
-        MINOR -> module in setOf("home", "jobs", "fines", "payments", "transfers", "settings")
-        else -> module == "home" || module == "settings"
+    /** Hard role rule: roles that may author each event type (null = not a state event). */
+    fun rolesForEvent(type: String): Set<String>? = when (type) {
+        "country.create", "state.sync" -> setOf(GOVERNMENT, BANK)
+        "member.added", "member.recover" -> setOf(GOVERNMENT, BANK)
+        "member.role.set", "member.update" -> setOf(GOVERNMENT)
+        "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
+        "retribution.set", "budget.approve" -> setOf(GOVERNMENT)
+        "job.publish", "job.confirm", "job.reject", "job.cancel",
+        "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov" -> setOf(GOVERNMENT)
+        "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
+        "payment.request", "payment.cancel", "transfer.request" -> setOf(MINOR)
+        "payroll.issue", "payment.bank", "payment.settle",
+        "transfer.execute", "transfer.reject",
+        "rate.set", "cash.move", "month.close", "minor.settle" -> setOf(BANK)
+        else -> null
     }
+
+    fun canCreateEvent(role: String, type: String): Boolean =
+        rolesForEvent(type)?.contains(role) == true
+
+    // Single source of navigation modules. Screens still re-check canSeeModule on open.
+    // BANK: Saldos (home), Caja (bank, with pending payments), Nómina (jobs), Transferencias (transfers)
+    // plus device settings. No fines, members, payments, ledger or government modules.
+    fun modulesFor(role: String): List<String> = when (role) {
+        GOVERNMENT -> listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
+        BANK -> listOf("home", "bank", "jobs", "transfers", "settings")
+        OBSERVER -> listOf("home", "members", "ledger", "settings")
+        MINOR -> listOf("home", "jobs", "fines", "payments", "transfers", "settings")
+        else -> listOf("home", "settings")
+    }
+
+    fun canSeeModule(role: String, module: String): Boolean = module in modulesFor(role)
 
     fun isReadOnly(role: String): Boolean = role == OBSERVER
 }
+
+/** Top-level alias so navigation always calls one role -> modules function. */
+fun modulesFor(role: String): List<String> = Roles.modulesFor(role)
 
 object FineStatus {
     const val PENDING = "PENDING"

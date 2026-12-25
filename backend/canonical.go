@@ -36,11 +36,11 @@ func envelopeSigningString(env *Envelope) string {
 		}
 		pb.WriteString(r)
 		pb.WriteByte(':')
-		pb.WriteString(env.Payloads[r])
+		pb.WriteString(env.PayloadHashes[r])
 	}
 
 	return strings.Join([]string{
-		"migov-envelope-v1",
+		"migov-envelope-v2",
 		env.EventID,
 		env.CountryID,
 		env.SenderDeviceID,
@@ -142,9 +142,16 @@ func (e *Envelope) ValidateShape(maxRecipients, maxPayload int) error {
 		if len(raw) > maxPayload {
 			return fmt.Errorf("payload too large")
 		}
+		wantHash := sha256.Sum256(raw)
+		if e.PayloadHashes[r] != hex.EncodeToString(wantHash[:]) {
+			return fmt.Errorf("payload hash mismatch")
+		}
 	}
 	if len(e.Payloads) != len(e.Recipients) {
 		return fmt.Errorf("payloads do not match recipients")
+	}
+	if len(e.PayloadHashes) != len(e.Recipients) {
+		return fmt.Errorf("payload hashes do not match recipients")
 	}
 	// Structural sanity only; the relay never reads plaintext contents.
 	if _, err := decodeB64(e.Signature); err != nil {

@@ -296,8 +296,29 @@ fun EmptyState(
     }
 }
 
+fun offlineBannerText(lang: String, pendingCount: Int): String {
+    val pending = if (lang == "pt") {
+        when (pendingCount) {
+            0 -> "0 mudanças pendentes de envio"
+            1 -> "1 mudança pendente de envio"
+            else -> "$pendingCount mudanças pendentes de envio"
+        }
+    } else {
+        when (pendingCount) {
+            0 -> "0 cambios pendientes de enviar"
+            1 -> "1 cambio pendiente de enviar"
+            else -> "$pendingCount cambios pendientes de enviar"
+        }
+    }
+    return t(
+        lang,
+        "Servidor caído: trabajando sin conexión. $pending; se enviarán solos al volver.",
+        "Servidor fora do ar: trabalhando offline. $pending; serão enviadas sozinhas quando voltar."
+    )
+}
+
 @Composable
-fun OfflineBanner(lang: String) {
+fun OfflineBanner(lang: String, pendingCount: Int) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(
@@ -308,11 +329,7 @@ fun OfflineBanner(lang: String) {
             )
             Spacer(Modifier.size(10.dp))
             Text(
-                t(
-                    lang,
-                    "Servidor caído: trabajando sin conexión. Los cambios se guardan y se enviarán solos al volver.",
-                    "Servidor fora do ar: trabalhando offline. As mudanças ficam salvas e serão enviadas sozinhas quando voltar."
-                ),
+                offlineBannerText(lang, pendingCount),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 fontWeight = FontWeight.Medium
@@ -809,7 +826,7 @@ fun ApprovalHost(
     pending: PendingChange,
     lang: String,
     pinRequired: Boolean,
-    wrongPin: Boolean,
+    pinErrorCode: String?,
     onConfirm: (String?) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -852,7 +869,7 @@ fun ApprovalHost(
             )
             Spacer(Modifier.height(8.dp))
             PinField(t(lang, "PIN de aprobación", "PIN de aprovação"), pin, { pin = it })
-            if (wrongPin) ErrorLine(errorText(lang, "wrong_pin"))
+            if (pinErrorCode != null) ErrorLine(errorText(lang, pinErrorCode))
         } else {
             NoticeTip(
                 t(

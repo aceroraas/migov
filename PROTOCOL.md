@@ -49,16 +49,22 @@ migov-register-v1\n
     "deviceA": "base64(ephemeralPub||nonce||aesGcmCiphertext)",
     "deviceB": "base64(…)"
   },
+  "payloadHashes": {
+    "deviceA": "hex(sha256(payloads[deviceA]))",
+    "deviceB": "hex(sha256(payloads[deviceB]))"
+  },
   "signature": "base64(ed25519)"
 }
 ```
 
 `seq` es un contador local del autor; el orden global lo asigna el relay como `serverSeq` (no firmado).
 
+`payloadHashes[r]` es el SHA-256 (hex) de los bytes descifrados en Base64 de `payloads[r]`. El relay valida que cada hash corresponda a su payload antes de aceptar el sobre; en el inbox entrega solo el ciphertext del destinatario, pero conserva todos los hashes para que la firma siga siendo verificable.
+
 Mensaje firmado (UTF-8), con `recipients` ordenados alfabéticamente:
 
 ```text
-migov-envelope-v1\n
+migov-envelope-v2\n
 {eventId}\n
 {countryId}\n
 {senderDeviceId}\n
@@ -67,7 +73,7 @@ migov-envelope-v1\n
 {seq}\n
 {type}\n
 {recipients.join(",")}\n
-{para cada recipient ordenado: recipient + ":" + payloads[recipient], unidos por "\n"}
+{para cada recipient ordenado: recipient + ":" + payloadHashes[recipient], unidos por "\n"}
 ```
 
 ## Cifrado por destinatario
@@ -97,7 +103,7 @@ Base configurable en la app (por defecto `https://migov.raasdev.xyz`). Respuesta
 
 - `Authorization: Bearer <deviceToken>`.
 - Registrar de nuevo el mismo `deviceId` (misma llave Ed25519 y país) rota el token; el registro en otro país se rechaza.
-- El relay solo entrega a cada dispositivo su propio ciphertext, en orden `serverSeq`, y lo borra tras ACK; guarda un tombstone para que reintentos con el mismo `eventId` sigan siendo idempotentes.
+- El relay solo entrega a cada dispositivo su propio ciphertext + todos los `payloadHashes` firmados, en orden `serverSeq`, y lo borra tras ACK; guarda un tombstone para que reintentos con el mismo `eventId` sigan siendo idempotentes. El receptor verifica que su ciphertext coincide con el hash firmado y luego la firma Ed25519.
 - Pendientes vencen a los 30 días por defecto. El relay no conserva historial tras ACK.
 - Límites: cuerpo ≤ 512 KiB, payload ≤ 160 KiB, ≤ 64 destinatarios, ≤ 32 dispositivos por país, rate limit por IP y por dispositivo (general, registro, escritura y lectura/ACK), concurrencia global limitada (429/503 con `Retry-After`).
 - La app muestra estado “servidor caído” cuando `/healthz` o la sincronización fallan; las acciones se encolan en el outbox local.

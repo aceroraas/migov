@@ -42,6 +42,8 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state
     val id = ui.identity
+    val meRole = st?.members?.firstOrNull { it.deviceId == id?.deviceId && it.active }?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(meRole, "settings")) return
     val scope = rememberCoroutineScope()
 
     var relayText by remember(ui.data.relayUrl) { mutableStateOf(ui.data.relayUrl) }
@@ -116,8 +118,8 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                                 )
                                 Roles.BANK -> t(
                                     lang,
-                                    "Como Banco ves y operas caja, tasa, nómina, pagos, transferencias, cierre y miembros (puedes invitar Observadores/Menores). No cambias roles ni reglas.",
-                                    "Como Banco você vê e opera caixa, taxa, folha, pagamentos, transferências, fechamento e membros (pode convidar Observadores/Menores). Não muda papéis nem regras."
+                                    "Como Banco ves Saldos, Caja (caja real, tasa, presupuesto, cierre y pagos por liquidar), Nómina y Transferencias por ejecutar, además de Ajustes del dispositivo. No ves multas, miembros ni Gobierno.",
+                                    "Como Banco você vê Saldos, Caixa (caixa real, taxa, orçamento, fechamento e pagamentos por liquidar), Folha e Transferências por executar, além de Ajustes do aparelho. Não vê multas, membros nem Governo."
                                 )
                                 Roles.OBSERVER -> t(
                                     lang,
@@ -126,8 +128,8 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                                 )
                                 else -> t(
                                     lang,
-                                    "Como Menor ves tu saldo, trabajos, multas, pagos, transferencias y ajustes. Tu rol no cambia hasta la mayoría de edad.",
-                                    "Como Menor você vê seu saldo, trabalhos, multas, pagamentos, transferências e ajustes. Seu papel não muda até a maioridade."
+                                    "Como Menor ves tu saldo, tus multas, pedir pago, trabajos y transferencias; tu rol no cambia hasta la mayoría de edad.",
+                                    "Como Menor você vê seu saldo, suas multas, pedir pagamento, trabalhos e transferências; seu papel não muda até a maioridade."
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -140,8 +142,8 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 NoticeTip(
                     t(
                         lang,
-                        "Si pierdes el acceso a este miembro (o cambias de teléfono), pide a Gobierno o Banco un código de recuperación (24 h, un solo uso) y escanéalo en Acceder → Recuperar cuenta. Los datos se descargan solos; conservas rol, saldos e historial y el dispositivo anterior queda fuera.",
-                        "Se perder o acesso deste membro (ou trocar de aparelho), peça a Governo ou Banco um código de recuperação (24 h, uso único) e escaneie em Acessar → Recuperar conta. Os dados baixam sozinhos; você mantém papel, saldos e histórico e o aparelho anterior fica fora."
+                        "Si pierdes el acceso a este miembro (o cambias de teléfono), pide a Gobierno un código de recuperación (24 h, un solo uso) y escanéalo en Acceder → Recuperar cuenta. Los datos se descargan solos; conservas rol, saldos e historial y el dispositivo anterior queda fuera.",
+                        "Se perder o acesso deste membro (ou trocar de aparelho), peça a Governo um código de recuperação (24 h, uso único) e escaneie em Acessar → Recuperar conta. Os dados baixam sozinhos; você mantém papel, saldos e histórico e o aparelho anterior fica fora."
                     )
                 )
                 if (st != null && id?.role == Roles.GOVERNMENT) {

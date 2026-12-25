@@ -55,8 +55,9 @@ private fun transferTone(status: String): Tone = when (status) {
 fun TransfersScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val myId = ui.identity?.deviceId ?: ""
-    val me = st.members.firstOrNull { it.deviceId == myId }
+    val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "transfers")) return
     val recipients = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled && it.deviceId != myId }
     val memberOf = { id: String -> st.members.firstOrNull { it.deviceId == id } }
     val myAcc = st.accounts[myId] ?: Account(myId)

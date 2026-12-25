@@ -126,8 +126,8 @@ private fun membersGuide(lang: String): List<String> = listOf(
     ),
     t(
         lang,
-        "Banco puede invitar Observadores/Menores y dar códigos de recuperación, pero no cambia roles ni el acceso de Gobierno.",
-        "Banco pode convidar Observadores/Menores e dar códigos de recuperação, mas não muda papéis nem o acesso do Governo."
+        "Solo Gobierno gestiona miembros, invitaciones, roles y códigos de recuperación. Banco no ve esta sección.",
+        "Só o Governo gerencia membros, convites, papéis e códigos de recuperação. Banco não vê esta seção."
     ),
     t(
         lang,
@@ -136,8 +136,8 @@ private fun membersGuide(lang: String): List<String> = listOf(
     ),
     t(
         lang,
-        "Recuperar cuenta: Gobierno o Banco generan un código de 24 h; el dispositivo nuevo escanea en Acceder → Recuperar cuenta y los datos se descargan solos.",
-        "Recuperar conta: Governo ou Banco geram um código de 24 h; o aparelho novo escaneia em Acessar → Recuperar conta e os dados baixam sozinhos."
+        "Recuperar cuenta: Gobierno genera un código de 24 h; el dispositivo nuevo escanea en Acceder → Recuperar cuenta y los datos se descargan solos.",
+        "Recuperar conta: o Governo gera um código de 24 h; o aparelho novo escaneia em Acessar → Recuperar conta e os dados baixam sozinhos."
     ),
     t(
         lang,
@@ -150,8 +150,9 @@ private fun membersGuide(lang: String): List<String> = listOf(
 fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
     val st = ui.state ?: return
     val myId = ui.identity?.deviceId ?: ""
-    val me = st.members.firstOrNull { it.deviceId == myId }
+    val me = st.members.firstOrNull { it.deviceId == myId && it.active }
     val role = me?.role ?: Roles.OBSERVER
+    if (!Roles.canSeeModule(role, "members")) return
     val readOnly = Roles.isReadOnly(role)
     val govCount = st.members.count { it.role == Roles.GOVERNMENT && it.active }
 
@@ -502,8 +503,8 @@ private fun MemberDetail(
                         } else {
                             t(
                                 lang,
-                                "Eres el único Gobierno: si pierdes este dispositivo, otro miembro de Gobierno o Banco deberá crear un país nuevo o recuperar tu cuenta con otro Gobierno.",
-                                "Você é o único Governo: se perder este aparelho, outro membro do Governo ou Banco deverá criar um país novo ou recuperar sua conta com outro Governo."
+                                "Eres el único Gobierno: si pierdes este dispositivo, tendrás que pedir a otro Gobierno que cree uno nuevo o que recupere tu cuenta.",
+                                "Você é o único Governo: se perder este aparelho, precisará pedir a outro Governo que crie um novo ou recupere sua conta."
                             )
                         }
                     )

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -114,6 +115,39 @@ fun HomeScreen(ui: UiState, lang: String) {
                     },
                     emphasize = true
                 )
+            }
+            if (role == Roles.BANK) {
+                val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
+                val totalFree = minors.sumOf { (st.accounts[it.deviceId] ?: Account(it.deviceId)).freeCents }
+                val totalReserved = minors.sumOf { (st.accounts[it.deviceId] ?: Account(it.deviceId)).reservedCents }
+                item {
+                    SectionCard(title = t(lang, "Saldos de menores", "Saldos dos menores")) {
+                        InfoRow(t(lang, "Total libre", "Total livre"), fmtMoney(totalFree, st.currency))
+                        InfoRow(t(lang, "Total reservado", "Total reservado"), fmtMoney(totalReserved, st.currency))
+                        Spacer(Modifier.height(4.dp))
+                        if (minors.isEmpty()) {
+                            Text(t(lang, "No hay menores activos.", "Não há menores ativos."), style = MaterialTheme.typography.bodySmall)
+                        }
+                        minors.forEach { m ->
+                            val acc = st.accounts[m.deviceId] ?: Account(m.deviceId)
+                            val debt = Reducer.totalDebtCents(st, m.deviceId)
+                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Avatar(m.name, m.avatar, size = 34.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(m.name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        t(lang, "Libre ", "Livre ") + fmtMoney(acc.freeCents, st.currency) +
+                                            " · " + t(lang, "reservado ", "reservado ") + fmtMoney(acc.reservedCents, st.currency) +
+                                            " · " + t(lang, "deuda ", "dívida ") + fmtMoney(debt, st.currency),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
             item {
                 SectionCard(title = t(lang, "Datos del país", "Dados do país")) {

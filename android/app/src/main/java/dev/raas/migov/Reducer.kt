@@ -206,6 +206,13 @@ object Reducer {
             return bootstrap(event)
         }
         if (event.countryId != state.countryId) return fail(state, "country_mismatch")
+        // Hard rule enforced on every device (sender pre-check and receiver replay): event type
+        // maps to allowed author roles. Extra ownership/status checks stay in each handler.
+        val author = member(state, event.authorDeviceId)
+        val allowedRoles = Roles.rolesForEvent(event.type)
+        if (author != null && allowedRoles != null && author.role !in allowedRoles) {
+            return fail(state, "forbidden")
+        }
         return try {
             when (event.type) {
                 "country.create", "state.sync" -> fail(state, "already_bootstrapped")

@@ -56,7 +56,10 @@ data class AppData(
     // While waiting for the first snapshot, only this inviter/authority may deliver `state.sync`.
     val expectedInviterId: String = "",
     val expectedInviterSigPubKey: String = "",
-    val pendingMode: String = ""
+    val pendingMode: String = "",
+    // Local brute-force lockout for the 4-digit PIN (lock screen and approval PIN).
+    val pinFailedAttempts: Int = 0,
+    val pinLockedUntil: Long = 0
 )
 
 /** Wraps the device's secret material with a non-exportable Android Keystore key. */

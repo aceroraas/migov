@@ -765,9 +765,18 @@ class ReducerTest {
         val all = listOf("home", "jobs", "fines", "payments", "transfers", "bank", "gov", "members", "ledger", "settings")
         assertTrue(all.all { Roles.canSeeModule(Roles.GOVERNMENT, it) })
         assertEquals(
-            setOf("home", "bank", "jobs", "fines", "payments", "transfers", "members", "ledger", "settings"),
+            setOf("home", "bank", "jobs", "transfers", "settings"),
             all.filter { Roles.canSeeModule(Roles.BANK, it) }.toSet()
         )
+        assertEquals(listOf("home", "bank", "jobs", "transfers", "settings"), modulesFor(Roles.BANK))
+        // Bank must not see fines, payments, members, ledger or government modules.
+        listOf("fines", "payments", "members", "ledger", "gov").forEach {
+            assertFalse(Roles.canSeeModule(Roles.BANK, it))
+        }
+        // Every role's nav comes from the single modulesFor function.
+        listOf(Roles.GOVERNMENT, Roles.BANK, Roles.OBSERVER, Roles.MINOR, "UNKNOWN").forEach { r ->
+            assertEquals(modulesFor(r).toSet(), all.filter { Roles.canSeeModule(r, it) }.toSet())
+        }
         assertEquals(
             setOf("home", "members", "ledger", "settings"),
             all.filter { Roles.canSeeModule(Roles.OBSERVER, it) }.toSet()
@@ -779,6 +788,54 @@ class ReducerTest {
         assertEquals(setOf("home", "settings"), all.filter { Roles.canSeeModule("UNKNOWN", it) }.toSet())
         assertTrue(Roles.isReadOnly(Roles.OBSERVER))
         listOf(Roles.GOVERNMENT, Roles.BANK, Roles.MINOR, "UNKNOWN").forEach { assertFalse(Roles.isReadOnly(it)) }
+    }
+
+    @Test fun hardEventRolePolicyMatrix() {
+        val govEvents = listOf(
+            "member.role.set", "member.update", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
+            "retribution.set", "budget.approve", "job.publish", "job.confirm", "job.reject", "job.cancel",
+            "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov"
+        )
+        val minorEvents = listOf(
+            "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
+            "payment.request", "payment.cancel", "transfer.request"
+        )
+        val bankEvents = listOf(
+            "payroll.issue", "payment.bank", "payment.settle", "transfer.execute", "transfer.reject",
+            "rate.set", "cash.move", "month.close", "minor.settle"
+        )
+        val sharedEvents = listOf("member.added", "member.recover")
+        govEvents.forEach {
+            assertTrue(Roles.canCreateEvent(Roles.GOVERNMENT, it))
+            assertFalse(Roles.canCreateEvent(Roles.BANK, it))
+            assertFalse(Roles.canCreateEvent(Roles.MINOR, it))
+            assertFalse(Roles.canCreateEvent(Roles.OBSERVER, it))
+        }
+        minorEvents.forEach {
+            assertTrue(Roles.canCreateEvent(Roles.MINOR, it))
+            assertFalse(Roles.canCreateEvent(Roles.GOVERNMENT, it))
+            assertFalse(Roles.canCreateEvent(Roles.BANK, it))
+            assertFalse(Roles.canCreateEvent(Roles.OBSERVER, it))
+        }
+        bankEvents.forEach {
+            assertTrue(Roles.canCreateEvent(Roles.BANK, it))
+            assertFalse(Roles.canCreateEvent(Roles.GOVERNMENT, it))
+            assertFalse(Roles.canCreateEvent(Roles.MINOR, it))
+            assertFalse(Roles.canCreateEvent(Roles.OBSERVER, it))
+        }
+        sharedEvents.forEach {
+            assertTrue(Roles.canCreateEvent(Roles.GOVERNMENT, it))
+            assertTrue(Roles.canCreateEvent(Roles.BANK, it))
+            assertFalse(Roles.canCreateEvent(Roles.MINOR, it))
+            assertFalse(Roles.canCreateEvent(Roles.OBSERVER, it))
+        }
+        // Reducer is the hard gate even if a screen calls with a forbidden role.
+        val st = base()
+        fail(st, ev("gate-bank-gov", "rules.set", bankId, jsonObj("taxBps" to 1000L, "maintenanceBps" to 0L)), "forbidden")
+        fail(st, ev("gate-gov-bank", "cash.move", govId, jsonObj("direction" to "IN", "amountCents" to 100L, "reason" to "x")), "forbidden")
+        fail(st, ev("gate-bank-minor", "payment.request", bankId, jsonObj("id" to "p1", "amountCents" to 100L, "method" to "Pix", "concept" to "x", "details" to "")), "forbidden")
+        fail(st, ev("gate-observer", "member.role.set", obsId, jsonObj("memberId" to obsId, "role" to Roles.BANK)), "forbidden")
+        fail(st, ev("gate-minor-gov", "budget.approve", m1, jsonObj("month" to "2026-02")), "forbidden")
     }
 
     @Test fun memberRoleChangeRules() {

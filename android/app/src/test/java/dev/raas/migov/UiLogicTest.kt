@@ -1,0 +1,43 @@
+package dev.raas.migov
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class UiLogicTest {
+    @Test fun offlineBannerAlwaysShowsPendingCount() {
+        assertTrue(offlineBannerText("es", 0).contains("0 cambios pendientes"))
+        assertTrue(offlineBannerText("es", 1).contains("1 cambio pendiente de enviar"))
+        assertTrue(offlineBannerText("es", 7).contains("7 cambios pendientes de enviar"))
+        assertTrue(offlineBannerText("pt", 1).contains("1 mudança pendente de envio"))
+        assertTrue(offlineBannerText("pt", 3).contains("3 mudanças pendentes de envio"))
+        assertTrue(offlineBannerText("es", 2).startsWith("Servidor caído: trabajando sin conexión. 2 cambios"))
+    }
+
+    @Test fun pinLocksAfterFiveFailedAttempts() {
+        var attempts = 0
+        var lockedUntil = 0L
+        val now = 1_000_000L
+        repeat(4) {
+            val (a, until) = Repository.nextPinFailure(attempts, now + it)
+            attempts = a
+            lockedUntil = until
+            assertTrue(lockedUntil == 0L)
+        }
+        assertEquals(4, attempts)
+        val (a5, until5) = Repository.nextPinFailure(attempts, now + 10)
+        assertEquals(0, a5)
+        assertEquals(now + 10 + Repository.PIN_LOCK_MS, until5)
+        assertTrue(until5 > now + 10)
+    }
+
+    @Test fun outOfOrderFundingErrorsAreRetriedNotDropped() {
+        listOf("insufficient_cash", "insufficient_budget", "coverage_below_100", "insufficient_free", "budget_not_approved").forEach {
+            assertTrue("$it must be retried", Repository.isTransientError(it))
+        }
+        // Permanent validation errors are still consumed/dropped immediately.
+        assertTrue(!Repository.isTransientError("forbidden"))
+        assertTrue(!Repository.isTransientError("month_already_closed"))
+        assertTrue(!Repository.isTransientError("month_out_of_order"))
+    }
+}

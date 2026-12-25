@@ -47,7 +47,9 @@ data class UiState(
     val flash: String? = null,
     val flashOk: Boolean = true,
     val lastError: String? = null,
-    val pendingChange: PendingChange? = null
+    val pendingChange: PendingChange? = null,
+    val pinLockedUntil: Long = 0,
+    val pendingOutboxCount: Int = 0
 ) {
     val identity: DeviceIdentity? get() = data.identity
     val state: CountryState? get() = data.state
@@ -100,7 +102,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             flash = flash,
             flashOk = flashOk,
             lastError = lastError,
-            pendingChange = pendingChange
+            pendingChange = pendingChange,
+            pinLockedUntil = data.pinLockedUntil,
+            pendingOutboxCount = data.events.count { !it.uploaded }
         )
     }
 
@@ -303,8 +307,18 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
                 val pc = pendingChange ?: return@withLock "rejected"
-                if (data.approvalMode == "PIN" && !pinMatches(pin.orEmpty(), secrets?.pinHash.orEmpty())) {
-                    return@withLock "wrong_pin"
+                if (data.approvalMode == "PIN") {
+                    val now = System.currentTimeMillis()
+                    if (data.pinLockedUntil > now) return@withLock "pin_locked"
+                    if (!pinMatches(pin.orEmpty(), secrets?.pinHash.orEmpty())) {
+                        val e = registerPinFailureLocked(now)
+                        persistLocked()
+                        publish()
+                        return@withLock e
+                    }
+                    if (data.pinFailedAttempts != 0 || data.pinLockedUntil != 0L) {
+                        data = data.copy(pinFailedAttempts = 0, pinLockedUntil = 0)
+                    }
                 }
                 pendingChange = null
                 val e = sendLocked(pc.type, pc.payload)
@@ -395,16 +409,35 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         return Crypto.hex(digest) == parts[1]
     }
 
+    /** Records one failed PIN check; after PIN_MAX_ATTEMPTS failures locks for PIN_LOCK_MS. */
+    private fun registerPinFailureLocked(now: Long): String {
+        val (attempts, lockedUntil) = nextPinFailure(data.pinFailedAttempts, now)
+        data = data.copy(pinFailedAttempts = attempts, pinLockedUntil = lockedUntil)
+        return if (lockedUntil > now) "pin_locked" else "wrong_pin"
+    }
+
     fun unlockWithPin(pin: String) {
         scope.launch {
             val ok = mutex.withLock {
                 ensureLoadedLockedOnly()
+                val now = System.currentTimeMillis()
+                if (data.pinLockedUntil > now) {
+                    pinError = true
+                    publish()
+                    return@withLock false
+                }
                 val stored = secrets?.pinHash.orEmpty()
                 val valid = stored.isBlank() || pinMatches(pin, stored)
                 if (valid) {
                     unlocked = true
                     pinError = false
+                    if (data.pinFailedAttempts != 0 || data.pinLockedUntil != 0L) {
+                        data = data.copy(pinFailedAttempts = 0, pinLockedUntil = 0)
+                        persistLocked()
+                    }
                 } else {
+                    registerPinFailureLocked(now)
+                    persistLocked()
                     pinError = true
                 }
                 publish()
@@ -1147,7 +1180,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 ackIds += env.eventId
             } else {
                 val code = out.error ?: "rejected"
-                val transient = code == "not_bootstrapped" || code in TRANSIENT_REDUCER_ERRORS
+                val transient = isTransientError(code)
                 if (transient) {
                     val n = (deferredAttempts[env.eventId] ?: 0) + 1
                     deferredAttempts[env.eventId] = n
@@ -1500,10 +1533,27 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     }
 
     companion object {
+        const val PIN_MAX_ATTEMPTS = 5
+        const val PIN_LOCK_MS = 60_000L
+
+        /** Rejections that may resolve once a later event (relay serverSeq order) is applied. */
+        fun isTransientError(code: String): Boolean =
+            code == "not_bootstrapped" || code in TRANSIENT_REDUCER_ERRORS
+
+        /** Pure PIN-attempt transition: 5th consecutive failure locks for 60 s and resets the counter. */
+        fun nextPinFailure(failedAttempts: Int, now: Long): Pair<Int, Long> =
+            if (failedAttempts + 1 >= PIN_MAX_ATTEMPTS) 0 to (now + PIN_LOCK_MS)
+            else (failedAttempts + 1) to 0L
+
         private val TRANSIENT_REDUCER_ERRORS = setOf(
             "job_not_found", "fine_not_found", "request_not_found", "transfer_not_found",
             "instance_not_found", "author_not_member", "invalid_status", "not_in_appeal",
-            "blocking_fine", "minor_not_found"
+            "blocking_fine", "minor_not_found",
+            // Arrival-order dependencies: an expense may be delivered before the income that
+            // covers it (relay serverSeq order differs from wall clocks). Leave it unacked and
+            // retry after the later events of the same/next poll have been applied.
+            "insufficient_cash", "insufficient_budget", "coverage_below_100",
+            "insufficient_free", "budget_not_approved"
         )
 
         /** Government changes that, with 2 active Government members, deserve a second review. */

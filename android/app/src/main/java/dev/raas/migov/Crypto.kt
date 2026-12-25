@@ -26,6 +26,8 @@ object Crypto {
 
     fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
+    fun sha256Hex(bytes: ByteArray): String = hex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
     fun ed25519PublicFromSeed(seed: ByteArray): ByteArray {
         require(seed.size == 32) { "ed25519 seed must be 32 bytes" }
         return Ed25519PrivateKeyParameters(seed, 0).generatePublicKey().encoded

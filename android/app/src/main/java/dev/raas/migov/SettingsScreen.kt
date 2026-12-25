@@ -44,6 +44,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
     val id = ui.identity
     val meRole = st?.members?.firstOrNull { it.deviceId == id?.deviceId && it.active }?.role ?: Roles.OBSERVER
     if (!Roles.canSeeModule(meRole, "settings")) return
+    val bankMember = st?.members?.firstOrNull { it.role == Roles.BANK && it.active }
     val scope = rememberCoroutineScope()
 
     var relayText by remember(ui.data.relayUrl) { mutableStateOf(ui.data.relayUrl) }
@@ -245,6 +246,37 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(onClick = { repo.resetGuides() }, modifier = Modifier.fillMaxWidth()) {
                     Text(t(lang, "Ver guías de nuevo", "Ver guias novamente"))
+                }
+            }
+        }
+        if (meRole == Roles.GOVERNMENT && st != null) {
+            item {
+                SectionCard(title = t(lang, "Sincronizar datos", "Sincronizar dados")) {
+                    Text(
+                        t(
+                            lang,
+                            "Si un dispositivo quedó con datos viejos (por ejemplo, por una actualización), Gobierno puede pedir al Banco su estado actual firmado. Solo se acepta la respuesta del Banco solicitado y para esta petición; úsalo sin otros cambios en curso.",
+                            "Se um aparelho ficou com dados antigos (por exemplo, por uma atualização), o Governo pode pedir ao Banco seu estado atual assinado. Só se aceita a resposta do Banco solicitado e para esta solicitação; use sem outras mudanças em andamento."
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (ui.data.pendingSyncPeerId.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        NoticeTip(t(lang, "Solicitud enviada al Banco; esperando respuesta…", "Solicitação enviada ao Banco; aguardando resposta…"))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { repo.requestStateSyncFromBank() },
+                        enabled = bankMember != null,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(t(lang, "Pedir estado actual al Banco", "Pedir estado atual ao Banco"))
+                    }
+                    if (bankMember == null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(t(lang, "No hay un miembro Banco activo.", "Não há um membro Banco ativo."), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }

@@ -1067,6 +1067,20 @@ class ReducerTest {
         assertTrue(re.ledger.last().description.contains("actualizado"))
     }
 
+    @Test fun budgetCannotBeApprovedWithoutCashOrAvailableBudget() {
+        val noCash = base(approvedMonth = "", caja = 0, budget = 0)
+        fail(noCash, ev("b-nocash", "budget.approve", govId, jsonObj("month" to "2026-02")), "no_cash_for_budget")
+        val budgetNoCash = base(approvedMonth = "", caja = 0, budget = 100_000)
+        fail(budgetNoCash, ev("b-nocaja", "budget.approve", govId, jsonObj("month" to "2026-02")), "no_cash_for_budget")
+        val cashNoBudget = base(approvedMonth = "", caja = 300_000, budget = 0)
+        fail(cashNoBudget, ev("b-nobudget", "budget.approve", govId, jsonObj("month" to "2026-02")), "budget_empty")
+        // After Bank registers cash, Government can approve and the plan snapshot has funds.
+        val funded = apply(cashNoBudget, ev("cash-b", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 10_000L, "reason" to "aporte")))
+        val approved = apply(funded, ev("b-ok", "budget.approve", govId, jsonObj("month" to "2026-02")))
+        assertEquals("2026-02", approved.approvedMonth)
+        assertEquals(10_000L, approved.budgetPlans.getValue("2026-02").availableAtApprovalCents)
+    }
+
     @Test fun cashMoveUpdatesTrackerAndRejectsBudgetOverdraw() {
         var st = base(caja = 300_000, budget = 100_000, ratePpm = 2_000_000)
         st = apply(st, ev("cin", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 5000L, "reason" to "x"), t0))

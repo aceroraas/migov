@@ -513,6 +513,10 @@ object Reducer {
      */
     private fun approveBudget(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
+        // Government may only approve a plan once Bank has registered real cash and it has
+        // converted into a positive available budget. Never approve an empty (0) budget.
+        if (s.cajaCents <= 0L) return fail(s, "no_cash_for_budget")
+        if (s.budgetAvailableCents <= 0L) return fail(s, "budget_empty")
         val month = e.payload.reqStr("month") ?: return fail(s, "missing_month")
         val current = monthKey(e.createdAt, s.timezone)
         if (month != current) return fail(s, "month_mismatch")

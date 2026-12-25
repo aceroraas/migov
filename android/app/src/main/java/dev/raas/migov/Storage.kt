@@ -59,7 +59,12 @@ data class AppData(
     val pendingMode: String = "",
     // Local brute-force lockout for the 4-digit PIN (lock screen and approval PIN).
     val pinFailedAttempts: Int = 0,
-    val pinLockedUntil: Long = 0
+    val pinLockedUntil: Long = 0,
+    // Government-initiated state repair: only the requested peer may answer with a snapshot.
+    val pendingSyncRequestId: String = "",
+    val pendingSyncPeerId: String = "",
+    val pendingSyncPeerSigPubKey: String = "",
+    val pendingSyncRequestedAt: Long = 0
 )
 
 /** Wraps the device's secret material with a non-exportable Android Keystore key. */

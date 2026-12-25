@@ -112,6 +112,11 @@ Base configurable en la app (por defecto `https://migov.raasdev.xyz`). Respuesta
 
 Para usar Firebase sin cambiar reglas ni eventos, exponer los mismos endpoints con Firebase Hosting + Cloud Functions (o un servicio mínimo) y guardar los sobres en Firestore/RTDB como buzón por dispositivo. La app solo cambiaría la URL base o el `RelayTransport`; los sobres, firmas y cifrado permanecen idénticos.
 
+## Reparación de estado (`state.request` / `state.sync`)
+
+- Gobierno puede pedir al Banco su estado actual con un evento `state.request` privado `{targetId, requestId}`. Solo el miembro Banco activo destinatario responde con un `state.sync` privado `{state, requestId}` dirigido al solicitante.
+- El dispositivo que pidió solo acepta ese `state.sync` si coincide el `requestId`, el `senderDeviceId` y la llave del Banco solicitado, dentro de 10 minutos, y si el snapshot pasa la validación de bootstrap (país, autor activo, Gobierno activo). Sin solicitud previa, un `state.sync` recibido con estado ya cargado se ignora.
+
 ## Reglas de negocio
 
 No viven en el relay. Viven en el reducer determinista de la app (ver propuesta y README).

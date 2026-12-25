@@ -80,6 +80,14 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     private var lastInboxCount = 0
     private val deferredAttempts = mutableMapOf<String, Int>()
 
+    @Volatile
+    private var appForeground = false
+
+    /** Notifications are only posted while no activity is visible. */
+    fun setAppForeground(value: Boolean) {
+        appForeground = value
+    }
+
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
@@ -134,7 +142,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
 
     private suspend fun loop() {
         while (true) {
-            val hasIdentity = mutex.withLock { data.identity != null && unlocked }
+            // Sync also while the UI is PIN-locked or the app is in background (notifications + data).
+            val hasIdentity = mutex.withLock { data.identity != null && secrets != null }
             if (hasIdentity) {
                 syncOnce()
                 val waitingForState = mutex.withLock { data.state == null }
@@ -778,6 +787,57 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         }
     }
 
+    /**
+     * Government can request the current signed-state snapshot from the active Bank member
+     * (one-time repair when an old client lost events before updating). The Bank only answers
+     * the exact requester + requestId; no snapshot is accepted unsolicited.
+     */
+    fun requestStateSyncFromBank() {
+        scope.launch {
+            val err = mutex.withLock {
+                ensureLoadedLockedOnly()
+                val st = data.state ?: return@withLock "not_joined"
+                val id = data.identity ?: return@withLock "no_identity"
+                val sec = secrets ?: return@withLock "no_secrets"
+                val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return@withLock "forbidden"
+                if (me.role != Roles.GOVERNMENT) return@withLock "forbidden"
+                val bank = st.members.firstOrNull { it.role == Roles.BANK && it.active }
+                    ?: return@withLock "no_bank_member"
+                val now = System.currentTimeMillis()
+                val requestId = newEventId()
+                val eventId = newEventId()
+                val seq = data.seq + 1
+                val payload = jsonObj("targetId" to bank.deviceId, "requestId" to requestId)
+                val env = try {
+                    buildLocalEnvelope(
+                        id, sec, eventId, "state.request", payload,
+                        mapOf(bank.deviceId to bank.encPubKey), seq, now
+                    )
+                } catch (_: Exception) {
+                    return@withLock "encrypt_failed"
+                }
+                data = data.copy(
+                    seq = seq,
+                    events = data.events + StoredEvent(env, false),
+                    seenEventIds = (data.seenEventIds + eventId).takeLast(3000),
+                    pendingSyncRequestId = requestId,
+                    pendingSyncPeerId = bank.deviceId,
+                    pendingSyncPeerSigPubKey = bank.sigPubKey,
+                    pendingSyncRequestedAt = now
+                )
+                persistLocked()
+                publish()
+                null
+            }
+            if (err != null) {
+                flashAsync(err, false)
+            } else {
+                flashAsync("sync_requested", true)
+                syncOnce()
+            }
+        }
+    }
+
     fun resetDevice() {
         scope.launch {
             mutex.withLock {
@@ -1155,14 +1215,47 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 continue
             }
 
+            if (env.type == "state.request") {
+                handleStateRequestLocked(env, payloadObj, senderMember)
+                deferredAttempts.remove(env.eventId)
+                markSeenLocked(env.eventId)
+                ackIds += env.eventId
+                changed = true
+                continue
+            }
             if (data.appliedEventIds.contains(env.eventId)) {
                 markSeenLocked(env.eventId)
                 ackIds += env.eventId
                 changed = true
                 continue
             }
+            if (env.type == "state.sync" && payloadObj["requestId"] != null) {
+                val expected = isExpectedSyncResponseLocked(env, payloadObj)
+                if (expected) {
+                    val out = Reducer.reduce(null, EventInput(env.eventId, env.countryId, env.senderDeviceId, env.createdAt, env.type, payloadObj))
+                    val snapshot = out.state
+                    val meId = id.deviceId
+                    if (out.applied && snapshot != null && snapshot.countryId == current.countryId &&
+                        snapshot.members.any { it.deviceId == meId && it.active }) {
+                        data = data.copy(
+                            state = snapshot,
+                            pendingSyncRequestId = "",
+                            pendingSyncPeerId = "",
+                            pendingSyncPeerSigPubKey = "",
+                            pendingSyncRequestedAt = 0
+                        )
+                        stateChanged = true
+                        changed = true
+                        deferredAttempts.remove(env.eventId)
+                        markAppliedLocked(env.eventId)
+                        markSeenLocked(env.eventId)
+                        ackIds += env.eventId
+                        continue
+                    }
+                }
+            }
             if (env.type == "state.sync" || env.type == "country.create") {
-                // Already bootstrapped: no-op, consume.
+                // Already bootstrapped: no-op, consume. (Unsolicited or expired syncs are ignored.)
                 markSeenLocked(env.eventId)
                 ackIds += env.eventId
                 changed = true
@@ -1178,6 +1271,10 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 markAppliedLocked(env.eventId)
                 markSeenLocked(env.eventId)
                 ackIds += env.eventId
+                if (!appForeground && env.senderDeviceId != id.deviceId) {
+                    val role = out.state?.members?.firstOrNull { it.deviceId == id.deviceId }?.role.orEmpty()
+                    Notifier.notifyEvent(appContext, data.language, out.state!!, role, id.deviceId, env.type, payloadObj)
+                }
             } else {
                 val code = out.error ?: "rejected"
                 val transient = isTransientError(code)
@@ -1399,6 +1496,56 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         // Invalid recovery requests are consumed silently.
     }
 
+    private fun JsonObject.stringField(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+
+    private fun isExpectedSyncResponseLocked(env: Envelope, payload: JsonObject): Boolean {
+        val reqId = payload.stringField("requestId") ?: return false
+        if (data.pendingSyncRequestId.isBlank() || reqId != data.pendingSyncRequestId) return false
+        if (env.senderDeviceId != data.pendingSyncPeerId) return false
+        if (env.senderPubKey != data.pendingSyncPeerSigPubKey) return false
+        val age = System.currentTimeMillis() - data.pendingSyncRequestedAt
+        return data.pendingSyncRequestedAt > 0 && age in 0..600_000L
+    }
+
+    /** Bank answers a Government `state.request` with a private signed snapshot for that request only. */
+    private fun handleStateRequestLocked(env: Envelope, payload: JsonObject, sender: Member) {
+        if (sender.role != Roles.GOVERNMENT) return
+        val st = data.state ?: return
+        val id = data.identity ?: return
+        val sec = secrets ?: return
+        val targetId = payload.stringField("targetId") ?: return
+        val requestId = payload.stringField("requestId") ?: return
+        if (targetId != id.deviceId) return
+        val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active } ?: return
+        if (me.role != Roles.BANK) return
+        runCatching {
+            val now = System.currentTimeMillis()
+            val snapshot = st.copy(
+                ledger = st.ledger.takeLast(300),
+                monthlySummaries = st.monthlySummaries.takeLast(24),
+                monthTrackers = st.monthTrackers.entries.sortedBy { it.key }.takeLast(24).associate { it.key to it.value }
+            )
+            val syncPayload = buildJsonObject {
+                put("state", AppJson.parseToJsonElement(AppJson.encodeToString(snapshot)))
+                put("requestId", requestId)
+            }
+            val syncEventId = newEventId()
+            val seq = data.seq + 1
+            val envSync = buildLocalEnvelope(
+                id, sec, syncEventId, "state.sync", syncPayload,
+                mapOf(sender.deviceId to sender.encPubKey), seq, now
+            )
+            data = data.copy(
+                seq = seq,
+                events = data.events + StoredEvent(envSync, false),
+                seenEventIds = (data.seenEventIds + syncEventId).takeLast(3000)
+            )
+            persistLocked()
+            publish()
+        }
+    }
+
     /**
      * Bank closes finished months deterministically when online. No vote is required:
      * closing only applies rules already signed and snapshots budget/committed/cash.
@@ -1424,7 +1571,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
 
     private suspend fun syncLocked() {
         ensureLoadedLockedOnly()
-        if (data.identity == null || !unlocked) return
+        if (data.identity == null || secrets == null) return
         syncing = true
         publish()
         try {
@@ -1439,6 +1586,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             var err: String? = ensureRegisteredLocked()
             if (err == null) err = flushOutboxLocked()
             if (err == null) err = pollInboxLocked()
+            // Responses generated while processing the inbox (join/recover/state.request) go out now.
+            if (err == null && data.events.any { !it.uploaded }) err = flushOutboxLocked()
             if (err == null && autoClosePendingMonthsLocked()) {
                 err = flushOutboxLocked()
             }

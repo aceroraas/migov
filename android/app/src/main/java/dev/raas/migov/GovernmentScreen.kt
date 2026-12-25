@@ -61,6 +61,7 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
     val minors = st.members.filter { it.role == Roles.MINOR && it.active && !it.settled }
     val nameOf = { id: String -> st.members.firstOrNull { it.deviceId == id }?.name ?: shortId(id) }
     val budgetApproved = st.approvedMonth == currentMonth
+    val canApprovePlan = st.cajaCents > 0L && st.budgetAvailableCents > 0L
     val plan = st.budgetPlans[currentMonth]
     val tracker = st.monthTrackers[currentMonth]
     val readOnly = Roles.isReadOnly(Roles.GOVERNMENT)
@@ -184,6 +185,16 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
 
                 if (showPlanForm) {
                     Spacer(Modifier.height(10.dp))
+                    if (!canApprovePlan) {
+                        NoticeTip(
+                            t(
+                                lang,
+                                "No se puede aprobar el plan todavía: la caja real está en ${fmtMoney(st.cajaCents, st.currency)} y el presupuesto disponible en ${fmtMoney(st.budgetAvailableCents, st.currency)}. Primero el Banco debe registrar un ingreso real (caja IN); después Gobierno aprueba el plan.",
+                                "Não se pode aprovar o plano ainda: o caixa real está em ${fmtMoney(st.cajaCents, st.currency)} e o orçamento disponível em ${fmtMoney(st.budgetAvailableCents, st.currency)}. Primeiro o Banco deve registrar uma entrada real (caixa IN); depois o Governo aprova o plano."
+                            )
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
                     Field(
                         t(lang, "Ingresos previstos del mes (${st.currency}, opcional)", "Entradas previstas do mês (${st.currency}, opcional)"),
                         projectedText,
@@ -204,10 +215,12 @@ fun GovernmentScreen(ui: UiState, repo: Repository, lang: String) {
                         } else {
                             t(lang, "Aprobar plan de $currentMonth", "Aprovar plano de $currentMonth")
                         },
+                        enabled = canApprovePlan,
                         onClick = {
                             planError = null
                             val projected = if (projectedText.isBlank()) 0L else parseAmountCents(projectedText)
                             when {
+                                !canApprovePlan -> planError = if (st.cajaCents <= 0L) "no_cash_for_budget" else "budget_empty"
                                 projected == null -> planError = "invalid_amount"
                                 planNote.length > 280 -> planError = "note_too_long"
                                 else -> {

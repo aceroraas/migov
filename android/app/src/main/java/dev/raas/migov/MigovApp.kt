@@ -14,7 +14,9 @@ class MigovApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        Notifier.ensureChannels(this)
         repo = Repository(this)
+        SyncService.start(this)
         try {
             val request = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(

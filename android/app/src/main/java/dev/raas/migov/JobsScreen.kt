@@ -1,6 +1,7 @@
 package dev.raas.migov
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,11 +13,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Work
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -62,6 +65,7 @@ private fun instanceTone(status: String): Tone = when (status) {
 
 private enum class JobsSection(val id: String, val icon: ImageVector) {
     PUBLISH("publish", Icons.Default.Build),
+    ACTIVE("active", Icons.Default.Work),
     REVIEW("review", Icons.Default.Assignment),
     PAYROLL("payroll", Icons.Default.Payments),
     MINE("mine", Icons.Default.Work),
@@ -86,7 +90,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
     var sectionId by remember { mutableStateOf<String?>(null) }
     var showGuide by remember { mutableStateOf(false) }
     val availableSections = buildList {
-        if (isGov) { add(JobsSection.PUBLISH); add(JobsSection.REVIEW); add(JobsSection.ALL) }
+        if (isGov) { add(JobsSection.PUBLISH); add(JobsSection.ACTIVE); add(JobsSection.REVIEW); add(JobsSection.ALL) }
         if (isBank) { add(JobsSection.PAYROLL); if (JobsSection.ALL !in this) add(JobsSection.ALL) }
         if (isMinor) { add(JobsSection.MINE); add(JobsSection.OPEN) }
         if (isEmpty()) add(JobsSection.ALL)
@@ -96,6 +100,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
 
     if (section == null) {
         val jobs = st.jobs
+        val activeCount = jobs.sumOf { j -> j.instances.count { it.status == InstanceStatus.ACCEPTED } }
         val reviewCount = jobs.count { j -> j.instances.any { it.status == InstanceStatus.COMPLETED } }
         val payrollCount = jobs.count { j -> j.instances.any { it.status == InstanceStatus.CONFIRMED } }
         val mineCount = jobs.count { j -> j.instances.any { it.minorId == myId } || j.assigneeId == myId }
@@ -152,7 +157,9 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                     ActionRow(
                         icon = sec.icon,
                         title = jobsSectionTitle(lang, sec),
-                        subtitle = jobsSectionSubtitle(lang, sec, reviewCount, payrollCount, mineCount, openCount),
+                        subtitle = if (sec == JobsSection.ACTIVE) {
+                            if (activeCount == 0) t(lang, "Nadie está trabajando ahora", "Ninguém está trabalhando agora") else t(lang, "$activeCount trabajo(s) en curso por menor", "$activeCount trabalho(s) em andamento por menor")
+                        } else jobsSectionSubtitle(lang, sec, reviewCount, payrollCount, mineCount, openCount),
                         onClick = { sectionId = sec.id },
                         tone = when (sec) {
                             JobsSection.REVIEW, JobsSection.PAYROLL -> if ((if (sec == JobsSection.REVIEW) reviewCount else payrollCount) > 0) Tone.WARNING else Tone.PRIMARY
@@ -166,6 +173,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
         val onBack = { sectionId = null }
         when (section) {
             JobsSection.PUBLISH -> JobPublishScreen(ui, repo, lang, onBack)
+            JobsSection.ACTIVE -> ActiveJobsByMinorScreen(ui, lang, onBack)
             JobsSection.REVIEW -> JobsListScreen(ui, repo, lang, JobFilter.REVIEW, jobsSectionTitle(lang, JobsSection.REVIEW), jobsSectionSubtitle(lang, JobsSection.REVIEW, st.jobs.count { j -> j.instances.any { it.status == InstanceStatus.COMPLETED } }, 0, 0, 0), onBack)
             JobsSection.PAYROLL -> JobsListScreen(ui, repo, lang, JobFilter.PAYROLL, jobsSectionTitle(lang, JobsSection.PAYROLL), jobsSectionSubtitle(lang, JobsSection.PAYROLL, 0, st.jobs.count { j -> j.instances.any { it.status == InstanceStatus.CONFIRMED } }, 0, 0), onBack)
             JobsSection.MINE -> JobsListScreen(ui, repo, lang, JobFilter.MINE, jobsSectionTitle(lang, JobsSection.MINE), t(lang, "Trabajos que aceptaste o tienes asignados.", "Trabalhos que você aceitou ou tem atribuídos."), onBack)
@@ -193,6 +201,7 @@ private fun jobsSubtitle(lang: String, role: String): String = when (role) {
 
 private fun jobsSectionTitle(lang: String, section: JobsSection): String = when (section) {
     JobsSection.PUBLISH -> t(lang, "Publicar trabajo", "Publicar trabalho")
+    JobsSection.ACTIVE -> t(lang, "Trabajos activos", "Trabalhos ativos")
     JobsSection.REVIEW -> t(lang, "Entregas por revisar", "Entregas para revisar")
     JobsSection.PAYROLL -> t(lang, "Nómina por pagar", "Folha para pagar")
     JobsSection.MINE -> t(lang, "Mis trabajos", "Meus trabalhos")
@@ -202,6 +211,7 @@ private fun jobsSectionTitle(lang: String, section: JobsSection): String = when 
 
 private fun jobsSectionSubtitle(lang: String, section: JobsSection, review: Int, payroll: Int, mine: Int, open: Int): String = when (section) {
     JobsSection.PUBLISH -> t(lang, "Crear una tarea y comprometer su pago", "Criar uma tarefa e comprometer seu pagamento")
+    JobsSection.ACTIVE -> t(lang, "Quién está trabajando en qué y desde cuándo", "Quem está trabalhando em quê e desde quando")
     JobsSection.REVIEW -> if (review == 0) t(lang, "Nada pendiente por confirmar", "Nada pendente para confirmar") else t(lang, "$review entrega(s) esperando revisión", "$review entrega(s) aguardando revisão")
     JobsSection.PAYROLL -> if (payroll == 0) t(lang, "Nada pendiente de pago", "Nada pendente de pagamento") else t(lang, "$payroll trabajo(s) listo(s) para pagar", "$payroll trabalho(s) pronto(s) para pagar")
     JobsSection.MINE -> t(lang, "$mine trabajo(s) tuyos o asignados", "$mine trabalho(s) seus ou atribuídos")
@@ -220,6 +230,11 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
     var plazasText by remember { mutableStateOf("1") }
     var open by remember { mutableStateOf(false) }
     var assigneeId by remember { mutableStateOf<String?>(null) }
+    var payMode by remember { mutableStateOf("PAYROLL") }
+    var payDay by remember { mutableStateOf(5) }
+    var repeatWeekly by remember { mutableStateOf(false) }
+    var repeatDays by remember { mutableStateOf(setOf<Int>()) }
+    var maxPerMinorText by remember { mutableStateOf("1") }
     var localError by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
@@ -271,7 +286,54 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                 } else {
                     Field(t(lang, "Plazas", "Vagas"), plazasText, { plazasText = it; localError = null }, numeric = true)
                 }
-                if (localError != null) ErrorLine(errorText(lang, localError!!))
+                Spacer(Modifier.height(8.dp))
+                Text(t(lang, "Forma de pago", "Forma de pagamento"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                SegmentedToggle(
+                    options = listOf("DIRECT" to t(lang, "Pago directo", "Pagamento direto"), "PAYROLL" to t(lang, "Nómina", "Folha")),
+                    selected = payMode,
+                    onSelect = { payMode = it; localError = null }
+                )
+                Text(
+                    if (payMode == "DIRECT") t(lang, "Al aprobar la entrega, el pago se acredita de inmediato al menor.", "Ao aprovar a entrega, o pagamento é creditado na hora ao menor.")
+                    else t(lang, "Al aprobar la entrega, la nómina queda programada para el día de pago elegido y se paga automáticamente.", "Ao aprovar a entrega, a folha fica programada para o dia de pagamento escolhido e é paga automaticamente."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (payMode == "PAYROLL") {
+                    Spacer(Modifier.height(6.dp))
+                    Text(t(lang, "Día de pago de la nómina", "Dia de pagamento da folha"), style = MaterialTheme.typography.labelMedium)
+                    ChipPicker(
+                        options = (1..7).map { it.toString() to weekdayShort(lang, it) },
+                        selected = payDay.toString(),
+                        onSelect = { payDay = it.toIntOrNull() ?: 5; localError = null }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = repeatWeekly,
+                        onClick = { repeatWeekly = !repeatWeekly; localError = null },
+                        label = { Text(t(lang, "Repetir durante la semana", "Repetir durante a semana")) }
+                    )
+                }
+                if (repeatWeekly) {
+                    Text(t(lang, "Días en que se repite (se crea una fecha automática para cada día desde hoy)", "Dias em que se repete (cria uma data automática para cada dia desde hoje)"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        (1..7).forEach { day ->
+                            FilterChip(
+                                selected = day in repeatDays,
+                                onClick = {
+                                    repeatDays = if (day in repeatDays) repeatDays - day else repeatDays + day
+                                    localError = null
+                                },
+                                label = { Text(weekdayShort(lang, day)) }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Field(t(lang, "Veces que un menor puede hacerlo", "Vezes que um menor pode fazer"), maxPerMinorText, { maxPerMinorText = it.filter { c -> c.isDigit() }; localError = null }, numeric = true)
+                if (localError != null) ErrorLine(localError!!)
                 Spacer(Modifier.height(8.dp))
                 PrimaryButton(
                     text = t(lang, "Publicar trabajo", "Publicar trabalho"),
@@ -280,10 +342,13 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                         val base = parseAmountCents(baseText)
                         val plazas = if (open) (plazasText.toIntOrNull() ?: 0) else 1
                         val target = assigneeId
+                        val maxPerMinor = maxPerMinorText.toIntOrNull() ?: 0
                         when {
                             title.isBlank() -> localError = t(lang, "Falta el título.", "Falta o título.")
                             base == null || base <= 0 -> localError = t(lang, "Pago base inválido.", "Pagamento base inválido.")
                             open && plazas < 1 -> localError = t(lang, "Plazas inválidas.", "Vagas inválidas.")
+                            repeatWeekly && repeatDays.isEmpty() -> localError = t(lang, "Elige al menos un día de repetición.", "Escolha ao menos um dia de repetição.")
+                            maxPerMinor < 1 || maxPerMinor > 1000 -> localError = t(lang, "Veces inválidas (1 a 1000).", "Vezes inválidas (1 a 1000).")
                             !open && (target == null || minors.none { it.deviceId == target }) -> localError = t(lang, "Elige un menor asignado.", "Escolha um menor atribuído.")
                             else -> {
                                 val commit = base * plazas.toLong()
@@ -298,7 +363,13 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                                         "open" to open,
                                         "assigneeId" to if (open) null else target,
                                         "plazas" to plazas,
-                                        "deadlineAt" to 0L
+                                        "deadlineAt" to 0L,
+                                        "payMode" to payMode,
+                                        "payDay" to if (payMode == "PAYROLL") payDay else 0,
+                                        "repeatDays" to kotlinx.serialization.json.buildJsonArray {
+                                            repeatDays.sorted().forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                                        },
+                                        "maxPerMinor" to maxPerMinor
                                     ),
                                     title = t(lang, "Publicar trabajo «${title.trim()}»", "Publicar trabalho «${title.trim()}»"),
                                     impacts = listOf(
@@ -312,6 +383,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                                             "Compromete ${fmtMoney(commit, st.currency)}: disponible ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}.",
                                             "Compromete ${fmtMoney(commit, st.currency)}: disponível ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}."
                                         ),
+                                        t(lang, "Pago: " + (if (payMode == "DIRECT") "directo al aprobar" else "nómina el " + weekdayShort(lang, payDay)) + " · Veces por menor: $maxPerMinor" + if (repeatWeekly) " · Repite: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (fechas automáticas)" else "", "Pagamento: " + (if (payMode == "DIRECT") "direto ao aprovar" else "folha na " + weekdayShort(lang, payDay)) + " · Vezes por menor: $maxPerMinor" + if (repeatWeekly) " · Repete: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (datas automáticas)" else ""),
                                         t(lang, "Requiere el plan de $month aprobado por Gobierno y tu PIN; publicar no mueve dinero por sí solo.", "Requer o plano de $month aprovado pelo Governo e seu PIN; publicar não move dinheiro sozinho."),
                                         t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
                                     ),
@@ -319,6 +391,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                                 )
                                 title = ""; desc = ""; baseText = ""; plazasText = "1"
                                 assigneeId = null; open = false
+                                payMode = "PAYROLL"; payDay = 5; repeatWeekly = false; repeatDays = emptySet(); maxPerMinorText = "1"
                             }
                         }
                     }
@@ -453,7 +526,25 @@ private fun JobsListScreen(
                 }
                 if (job.deadlineAt > 0) {
                     Spacer(Modifier.height(4.dp))
-                    Text(t(lang, "Límite: ", "Prazo: ") + fmtTime(job.deadlineAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        (if (job.repeatDays.isNotEmpty()) t(lang, "Fecha: ", "Data: ") else t(lang, "Límite: ", "Prazo: ")) + fmtTime(job.deadlineAt).take(10),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (job.payMode == "DIRECT") t(lang, "Pago directo al aprobar", "Pagamento direto ao aprovar")
+                    else t(lang, "Nómina", "Folha") + if (job.payDay in 1..7) " · " + t(lang, "día de pago ", "dia de pagamento ") + weekdayShort(lang, job.payDay) else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (job.repeatDays.isNotEmpty()) {
+                    Text(
+                        t(lang, "Repite: ", "Repete: ") + job.repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " · " + t(lang, "máx. ${job.maxPerMinor} vez/veces por menor", "máx. ${job.maxPerMinor} vez/vezes por menor"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 if (isGov && job.committedCents > 0) {
                     Text(t(lang, "Comprometido: ", "Comprometido: ") + fmtMoney(job.committedCents, st.currency), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -473,6 +564,31 @@ private fun JobsListScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             StatusPill(statusName(lang, inst.status), instanceTone(inst.status))
+                        }
+                        if (inst.acceptedAt > 0) {
+                            val endAt = when {
+                                inst.completedAt > 0 -> inst.completedAt
+                                inst.confirmedAt > 0 -> inst.confirmedAt
+                                inst.issuedAt > 0 -> inst.issuedAt
+                                else -> System.currentTimeMillis()
+                            }
+                            Text(
+                                (if (inst.status == InstanceStatus.ACCEPTED) t(lang, "Tiempo trabajando: ", "Tempo trabalhando: ") else t(lang, "Tiempo total: ", "Tempo total: ")) + formatDuration(lang, endAt - inst.acceptedAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (inst.status == InstanceStatus.CONFIRMED) {
+                            val payDate = if (inst.payAt > 0) fmtTime(inst.payAt).take(10) else ""
+                            val approvedText = when {
+                                job.payMode == "PAYROLL" && inst.payAt > System.currentTimeMillis() ->
+                                    t(lang, "Trabajo aprobado por Gobierno · la nómina se paga el $payDate (automático).", "Trabalho aprovado pelo Governo · a folha é paga em $payDate (automático).")
+                                job.payMode == "PAYROLL" ->
+                                    t(lang, "Trabajo aprobado por Gobierno · nómina lista para pago automático.", "Trabalho aprovado pelo Governo · folha pronta para pagamento automático.")
+                                else -> t(lang, "Trabajo aprobado por Gobierno.", "Trabalho aprovado pelo Governo.")
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(approvedText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
                         }
                         if (inst.note.isNotBlank()) {
                             Text(t(lang, "Nota: ", "Nota: ") + inst.note, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -551,7 +667,8 @@ private fun JobsListScreen(
                                                 title = t(lang, "Confirmar entrega de $minor", "Confirmar entrega de $minor"),
                                                 impacts = listOf(
                                                     t(lang, "Entrega de «${job.title}» confirmada al $pct% del pago base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else "", "Entrega de «${job.title}» confirmada em $pct% do pagamento base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else ""),
-                                                    t(lang, "Queda listo para que el Banco pague la nómina automáticamente al estar en línea. El compromiso sigue reservado hasta el pago; confirmar no paga todavía.", "Fica pronto para o Banco pagar a folha automaticamente ao ficar online. O compromisso segue reservado até o pagamento; confirmar ainda não paga."),
+                                                    if (job.payMode == "DIRECT") t(lang, "Pago directo: al confirmar se acredita el neto al saldo libre de $minor y se descuenta el bruto real de la caja; es inmediato.", "Pagamento direto: ao confirmar credita-se o líquido no saldo livre de $minor e desconta-se o bruto real do caixa; é imediato.")
+                                                    else t(lang, "Nómina: queda aprobada y se paga automáticamente el " + (if (job.payDay in 1..7) weekdayShort(lang, job.payDay) else t(lang, "día de pago", "dia de pagamento")) + " (o antes si ya es ese día). El Banco la emite al estar en línea.", "Folha: fica aprovada e é paga automaticamente na " + (if (job.payDay in 1..7) weekdayShort(lang, job.payDay) else t(lang, "dia de pagamento", "dia de pagamento")) + " (ou antes se já for esse dia). O Banco a emite ao ficar online."),
                                                     t(lang, "El pago calculará impuesto ${fmtPctBps(job.captureTaxBps)} y manutención ${fmtPctBps(job.captureMaintenanceBps)} (más ajuste) con la inflación vigente al pagar.", "O pagamento calculará imposto ${fmtPctBps(job.captureTaxBps)} e manutenção ${fmtPctBps(job.captureMaintenanceBps)} (mais ajuste) com a inflação vigente ao pagar."),
                                                     t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
                                                 ),
@@ -589,7 +706,8 @@ private fun JobsListScreen(
                                 }
                             )
                         }
-                        if (isBank && inst.status == InstanceStatus.CONFIRMED) {
+                        val payrollDue = inst.payAt <= 0L || inst.payAt <= System.currentTimeMillis()
+                        if (isBank && inst.status == InstanceStatus.CONFIRMED && payrollDue) {
                             PrimaryButton(
                                 text = t(lang, "Pagar nómina", "Pagar folha"),
                                 onClick = {
@@ -623,7 +741,7 @@ private fun JobsListScreen(
                                 title = t(lang, "Aceptar trabajo «${job.title}»", "Aceitar trabalho «${job.title}»"),
                                 impacts = listOf(
                                     t(lang, "Te asignas una plaza del trabajo «${job.title}» con pago base ${fmtMoney(job.baseCents, st.currency)}.", "Você assume uma vaga do trabalho «${job.title}» com pagamento base ${fmtMoney(job.baseCents, st.currency)}."),
-                                    t(lang, "No mueve dinero ahora: podrás completar la entrega y cobrar cuando Gobierno la confirme y Banco pague.", "Não move dinheiro agora: você poderá concluir a entrega e receber quando Governo confirmar e Banco pagar."),
+                                    t(lang, "No mueve dinero ahora: podrás completar la entrega y cobrar cuando Gobierno la confirme (" + (if (job.payMode == "DIRECT") "pago directo al aprobar" else "nómina el " + (if (job.payDay in 1..7) weekdayShort(lang, job.payDay) else "día de pago")) + ").", "Não move dinheiro agora: você poderá concluir a entrega e receber quando o Governo confirmar (" + (if (job.payMode == "DIRECT") "pagamento direto ao aprovar" else "folha na " + (if (job.payDay in 1..7) weekdayShort(lang, job.payDay) else "dia de pagamento")) + ")."),
                                     t(lang, "Queda en el Historial.", "Fica no Histórico.")
                                 ),
                                 confirmLabel = t(lang, "Aceptar trabajo", "Aceitar trabalho")
@@ -663,4 +781,74 @@ private fun JobsListScreen(
         }
     }
     prompt?.let { spec -> InputDialog(spec = spec, lang = lang, onDismiss = { prompt = null }) }
+}
+
+@Composable
+private fun ActiveJobsByMinorScreen(ui: UiState, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    val now = System.currentTimeMillis()
+    val rows = st.members.filter { it.role == Roles.MINOR }.mapNotNull { m ->
+        val active = st.jobs.flatMap { job ->
+            job.instances.filter { it.minorId == m.deviceId && it.status == InstanceStatus.ACCEPTED }.map { job to it }
+        }
+        if (active.isEmpty()) null else m to active
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                Icons.Default.Work,
+                t(lang, "Trabajos activos", "Trabalhos ativos"),
+                lang,
+                onBack = onBack,
+                subtitle = t(lang, "Por menor: quién está trabajando en qué y tiempo transcurrido.", "Por menor: quem está trabalhando em quê e tempo decorrido.")
+            )
+        }
+        if (rows.isEmpty()) {
+            item { EmptyState(lang, "Nadie está trabajando en un trabajo aceptado ahora.", "Ninguém está trabalhando em um trabalho aceito agora.") }
+        }
+        items(rows, key = { it.first.deviceId }) { (m, active) ->
+            SectionCard(title = m.name) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Avatar(m.name, m.avatar, size = 38.dp)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        t(lang, "${active.size} trabajo(s) en curso", "${active.size} trabalho(s) em andamento"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 10.dp)
+                    )
+                }
+                active.forEach { (job, inst) ->
+                    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(job.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            StatusPill(t(lang, "Trabajando", "Trabalhando"), Tone.PRIMARY)
+                        }
+                        Text(
+                            t(lang, "Tiempo trabajando: ", "Tempo trabalhando: ") + formatDuration(lang, (now - inst.acceptedAt).coerceAtLeast(0)),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (job.deadlineAt > 0) {
+                            Text(
+                                t(lang, "Entrega prevista: ", "Entrega prevista: ") + fmtTime(job.deadlineAt).take(10),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            if (job.payMode == "DIRECT") t(lang, "Pago directo al aprobar", "Pagamento direto ao aprovar")
+                            else t(lang, "Nómina", "Folha") + if (job.payDay in 1..7) " · " + weekdayShort(lang, job.payDay) else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

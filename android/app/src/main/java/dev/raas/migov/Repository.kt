@@ -1633,7 +1633,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val me = localMemberLocked() ?: return false
         if (!me.hasRole(Roles.BANK)) return false
         if (lastInboxCount >= 100) return false
-        val pending = Reducer.pendingPayroll(st).take(24)
+        val now = System.currentTimeMillis()
+        val pending = Reducer.pendingPayroll(st, now).take(24)
         if (pending.isEmpty()) return false
         var sentAny = false
         for ((jobId, instanceId) in pending) {
@@ -1815,14 +1816,14 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         // Relay polling policy: adults poll every 30 s; minors only burst briefly while waiting
         // for an adult response, otherwise they sync on open/action plus a 5 min fallback.
         const val POLL_ADULT_MS = 30_000L
-        const val POLL_MINOR_PENDING_MS = 15_000L
-        const val POLL_MINOR_IDLE_MS = 300_000L
+        const val POLL_MINOR_MS = 60_000L
         const val POLL_OFFLINE_MS = 60_000L
 
         fun pollDelayMs(role: String, waitingForState: Boolean, minorPending: Boolean, online: Boolean): Long = when {
             waitingForState && online -> 2_500L
             waitingForState -> 5_000L
-            role == Roles.MINOR -> if (minorPending) (if (online) POLL_MINOR_PENDING_MS else POLL_MINOR_PENDING_MS * 2) else POLL_MINOR_IDLE_MS
+            // Minors: one simple pull per minute on each screen (no aggressive bursts).
+            role == Roles.MINOR -> POLL_MINOR_MS
             !online -> POLL_OFFLINE_MS
             else -> POLL_ADULT_MS
         }

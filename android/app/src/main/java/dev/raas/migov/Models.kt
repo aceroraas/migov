@@ -143,6 +143,7 @@ data class JobInstance(
     val acceptedAt: Long = 0,
     val completedAt: Long = 0,
     val confirmedAt: Long = 0,
+    val payAt: Long = 0,
     val issuedAt: Long = 0,
     val inflationBps: Long = 0,
     val taxBps: Long = 0,
@@ -170,7 +171,17 @@ data class Job(
     val deadlineAt: Long = 0,
     val captureTaxBps: Long = 0,
     val captureMaintenanceBps: Long = 0,
-    val committedCents: Long = 0
+    val committedCents: Long = 0,
+    /** DIRECT pays the minor as soon as Government confirms; PAYROLL pays on [payDay]. */
+    val payMode: String = "PAYROLL",
+    /** ISO weekday 1..7 for PAYROLL; 0 = legacy/immediate. */
+    val payDay: Int = 0,
+    /** ISO weekdays 1..7 when the job repeats during the week; empty = one-time job. */
+    val repeatDays: List<Int> = emptyList(),
+    /** Maximum times one minor may do this job/series (rejects do not consume). */
+    val maxPerMinor: Int = 1,
+    /** Groups recurring occurrences generated from the same publication. */
+    val seriesId: String = ""
 )
 
 @Serializable

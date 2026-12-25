@@ -28,6 +28,11 @@ fun errorText(lang: String, code: String): String = when (code) {
     "too_many_photo_fields" -> t(lang, "Cada método puede tener como máximo un campo de foto.", "Cada método pode ter no máximo um campo de foto.")
     "method_not_found" -> t(lang, "Método de pago no encontrado.", "Método de pagamento não encontrado.")
     "methods_already_present" -> t(lang, "Los métodos integrados ya están configurados.", "Os métodos integrados já estão configurados.")
+    "invalid_paymode" -> t(lang, "Forma de pago inválida (directo o nómina).", "Forma de pagamento inválida (direto ou folha).")
+    "invalid_payday" -> t(lang, "Día de pago inválido (1 a 7).", "Dia de pagamento inválido (1 a 7).")
+    "invalid_max_per_minor" -> t(lang, "La cantidad de veces debe ser entre 1 y 1000.", "A quantidade de vezes deve ser entre 1 e 1000.")
+    "max_instances_reached" -> t(lang, "Ese menor ya alcanzó el máximo de veces para este trabajo.", "Esse menor já atingiu o máximo de vezes para este trabalho.")
+    "payroll_not_due" -> t(lang, "La nómina aún no llega a su fecha de pago.", "A folha ainda não chegou à data de pagamento.")
     "camera_permission" -> t(lang, "Permiso de cámara denegado; puedes adjuntar la foto desde la galería.", "Permissão de câmera negada; você pode anexar a foto da galeria.")
     "camera_error" -> t(lang, "No se pudo abrir la cámara en este dispositivo.", "Não foi possível abrir a câmera neste aparelho.")
     "cannot_delete_self" -> t(lang, "No puedes borrar tu propia cuenta de miembro.", "Você não pode apagar sua própria conta de membro.")
@@ -294,3 +299,35 @@ fun parseRatePpm(text: String): Long? {
 }
 
 fun shortId(id: String): String = if (id.length <= 12) id else id.take(6) + "…" + id.takeLast(4)
+
+/** Human-readable elapsed time, e.g. "1 día, 2 horas" / "3 horas, 15 min" (no dates). */
+fun formatDuration(lang: String, ms: Long): String {
+    val t = ms.coerceAtLeast(0L)
+    val days = t / 86_400_000L
+    val hours = (t % 86_400_000L) / 3_600_000L
+    val mins = (t % 3_600_000L) / 60_000L
+    fun part(n: Long, esSing: String, esPl: String, ptSing: String, ptPl: String): String =
+        if (lang == "pt") "$n " + (if (n == 1L) ptSing else ptPl) else "$n " + (if (n == 1L) esSing else esPl)
+    return when {
+        days > 0 -> {
+            val d = part(days, "día", "días", "dia", "dias")
+            if (hours > 0) d + ", " + part(hours, "hora", "horas", "hora", "horas") else d
+        }
+        hours > 0 -> {
+            val h = part(hours, "hora", "horas", "hora", "horas")
+            if (mins > 0) h + ", " + part(mins, "min", "min", "min", "min") else h
+        }
+        mins > 0 -> part(mins, "min", "min", "min", "min")
+        else -> t(lang, "menos de 1 min", "menos de 1 min")
+    }
+}
+
+fun weekdayShort(lang: String, isoDay: Int): String = when (isoDay) {
+    1 -> t(lang, "Lun", "Seg")
+    2 -> t(lang, "Mar", "Ter")
+    3 -> t(lang, "Mié", "Qua")
+    4 -> t(lang, "Jue", "Qui")
+    5 -> t(lang, "Vie", "Sex")
+    6 -> t(lang, "Sáb", "Sáb")
+    else -> t(lang, "Dom", "Dom")
+}

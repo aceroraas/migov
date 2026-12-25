@@ -1278,6 +1278,72 @@ class ReducerTest {
         assertEquals(2, promoted.members.count { it.hasRole(Roles.GOVERNMENT) && it.active })
     }
 
+    @Test fun jobDirectPaymentAndScheduledPayrollFlow() {
+        var st = base(approvedMonth = "2026-02", free1 = 0, caja = 1_000_000, budget = 100_000)
+        // Direct payment: Government confirms and the minor is paid in the same event.
+        st = apply(st, ev("pub-direct", "job.publish", govId, jsonObj(
+            "id" to "job-direct", "title" to "Directo", "description" to "", "baseCents" to 10_000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0, "maxPerMinor" to 1
+        ), t0 + 1))
+        st = acceptedCompleted(st, jobId = "job-direct", acceptId = "acc-direct", at = t0 + 10)
+        val cajaBefore = st.cajaCents
+        st = apply(st, ev("conf-direct", "job.confirm", govId, jsonObj("jobId" to "job-direct", "instanceId" to "acc-direct", "percent" to 100, "reason" to ""), t0 + 20))
+        val directInst = st.jobs.first { it.id == "job-direct" }.instances.first()
+        assertEquals(InstanceStatus.PAID, directInst.status)
+        assertEquals(9000L, st.accounts[m1]!!.freeCents)
+        assertEquals(0L, st.budgetCommittedCents)
+        assertEquals(cajaBefore - 10_000L, st.cajaCents)
+        assertTrue(Reducer.pendingPayroll(st).isEmpty())
+        assertTrue(st.ledger.any { it.description.startsWith("Pago directo:") })
+
+        // Payroll: confirm schedules payAt for the next chosen weekday; not paid before that date.
+        st = apply(st, ev("pub-pay", "job.publish", govId, jsonObj(
+            "id" to "job-pay", "title" to "Nómina", "description" to "", "baseCents" to 10_000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "PAYROLL", "payDay" to 5, "maxPerMinor" to 1
+        ), t0 + 30))
+        st = acceptedCompleted(st, jobId = "job-pay", acceptId = "acc-pay", at = t0 + 40)
+        st = apply(st, ev("conf-pay", "job.confirm", govId, jsonObj("jobId" to "job-pay", "instanceId" to "acc-pay", "percent" to 100, "reason" to ""), t0 + 50))
+        val payInst = st.jobs.first { it.id == "job-pay" }.instances.first()
+        // t0 = Tuesday 2026-02-10 UTC; next Friday start of day = 2026-02-13T00:00:00Z.
+        val friday = Instant.parse("2026-02-13T00:00:00Z").toEpochMilli()
+        assertEquals(InstanceStatus.CONFIRMED, payInst.status)
+        assertEquals(friday, payInst.payAt)
+        assertTrue(Reducer.pendingPayroll(st, friday - 1).isEmpty())
+        assertTrue(Reducer.pendingPayroll(st, friday).any { it.first == "job-pay" })
+        fail(st, ev("pay-early", "payroll.issue", bankId, jsonObj("jobId" to "job-pay", "instanceId" to "acc-pay"), t0 + 60), "payroll_not_due")
+        st = apply(st, ev("pay-due", "payroll.issue", bankId, jsonObj("jobId" to "job-pay", "instanceId" to "acc-pay"), friday + 1))
+        assertEquals(InstanceStatus.PAID, st.jobs.first { it.id == "job-pay" }.instances.first().status)
+        assertEquals(18_000L, st.accounts[m1]!!.freeCents)
+    }
+
+    @Test fun recurringJobCreatesAutomaticDatesAndRespectsMaxPerMinor() {
+        var st = base(approvedMonth = "2026-02", caja = 1_000_000, budget = 100_000)
+        // t0 is Tuesday 2026-02-10; repeat Wednesday (3) and Friday (5) -> Wed 11 and Fri 13.
+        st = apply(st, ev("pub-rep", "job.publish", govId, jsonObj(
+            "id" to "weekly", "title" to "Semanal", "description" to "", "baseCents" to 1000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "PAYROLL", "payDay" to 5,
+            "repeatDays" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(3)); add(kotlinx.serialization.json.JsonPrimitive(5))
+            },
+            "maxPerMinor" to 1
+        ), t0))
+        val occurrences = st.jobs.filter { it.seriesId == "weekly" }
+        assertEquals(listOf("weekly-2026-02-11", "weekly-2026-02-13"), occurrences.map { it.id })
+        assertEquals(2000L, st.budgetCommittedCents)
+        assertEquals(98_000L, st.budgetAvailableCents)
+        assertEquals(1, occurrences.first().maxPerMinor)
+        assertEquals(listOf(3, 5), occurrences.first().repeatDays)
+        val wed = occurrences.first { it.id == "weekly-2026-02-11" }
+        st = apply(st, ev("acc-wed", "job.accept", m1, jsonObj("jobId" to wed.id), t0 + 100))
+        assertEquals(1, st.jobs.first { it.id == wed.id }.instances.size)
+        // Same minor already did one occurrence of the series; maxPerMinor=1 blocks the next one.
+        val fri = occurrences.first { it.id == "weekly-2026-02-13" }
+        fail(st, ev("acc-fri", "job.accept", m1, jsonObj("jobId" to fri.id), t0 + 200), "max_instances_reached")
+    }
+
     // ---------- budget plan, cash tracker, month close order ----------
 
     @Test fun budgetPlanApprovalSnapshotAndNoMoneyMovement() {

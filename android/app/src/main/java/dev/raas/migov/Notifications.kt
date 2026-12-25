@@ -89,6 +89,9 @@ object Notifier {
     private fun JsonObject.s(key: String): String =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
 
+    private fun JsonObject.b(key: String): Boolean =
+        (this[key] as? JsonPrimitive)?.let { it.isString && it.content == "true" || it.content == "true" } ?: false
+
     private fun targetMinorId(state: CountryState, type: String, payload: JsonObject): String = when (type) {
         "fine.create", "payment.request" -> payload.s("minorId")
         "job.publish" -> payload.s("assigneeId")
@@ -131,7 +134,10 @@ object Notifier {
         }
     }
 
-    private fun describe(lang: String, type: String, payload: JsonObject): Pair<String, String> {
+    private fun describe(lang: String, type: String, payload: JsonObject, state: CountryState): Pair<String, String> {
+        val payment = state.paymentRequests.firstOrNull { it.id == payload.s("id") }
+        val job = state.jobs.firstOrNull { it.id == payload.s("jobId") }
+        val instance = job?.instances?.firstOrNull { it.id == payload.s("instanceId") }
         val title = when (type) {
             "cash.move" -> t(lang, "Movimiento de caja", "Movimento de caixa")
             "rate.set" -> t(lang, "Nueva tasa anunciada", "Nova taxa anunciada")
@@ -152,9 +158,9 @@ object Notifier {
             "fine.pay" -> t(lang, "Multa pagada", "Multa paga")
             "payment.request" -> t(lang, "Pago solicitado", "Pagamento solicitado")
             "payment.cancel" -> t(lang, "Pago cancelado", "Pagamento cancelado")
-            "payment.gov" -> t(lang, "Decisión de Gobierno", "Decisão do Governo")
-            "payment.bank" -> t(lang, "Decisión de Banco", "Decisão do Banco")
-            "payment.settle" -> t(lang, "Pago actualizado", "Pagamento atualizado")
+            "payment.gov" -> if (payload.b("approve")) t(lang, "Pago aprobado y pagado", "Pagamento aprovado e pago") else t(lang, "Pago rechazado por Gobierno", "Pagamento recusado pelo Governo")
+            "payment.bank" -> if (payload.b("approve")) t(lang, "Pago aprobado por Banco", "Pagamento aprovado pelo Banco") else t(lang, "Pago rechazado por Banco", "Pagamento recusado pelo Banco")
+            "payment.settle" -> if (payload.s("outcome") == "PAID") t(lang, "Pago realizado", "Pagamento realizado") else t(lang, "Pago fallido", "Pagamento falhou")
             "transfer.request" -> t(lang, "Transferencia por ejecutar", "Transferência por executar")
             "transfer.execute" -> t(lang, "Transferencia ejecutada", "Transferência executada")
             "transfer.reject" -> t(lang, "Transferencia rechazada", "Transferência recusada")
@@ -168,6 +174,13 @@ object Notifier {
         val detail = when (type) {
             "job.publish", "fine.create" -> payload.s("title")
             "payment.request" -> payload.s("concept")
+            "payment.gov", "payment.bank", "payment.cancel", "payment.settle" -> payment?.concept.orEmpty()
+            "job.confirm" -> when {
+                job?.payMode == "DIRECT" -> t(lang, "Trabajo aprobado: pago directo acreditado a tu saldo.", "Trabalho aprovado: pagamento direto creditado no seu saldo.")
+                instance?.payAt ?: 0L > 0L -> t(lang, "Trabajo aprobado. La nómina se paga el ${fmtTime(instance!!.payAt).take(10)}.", "Trabalho aprovado. A folha é paga em ${fmtTime(instance!!.payAt).take(10)}.")
+                else -> t(lang, "Trabajo aprobado; nómina lista para pago automático.", "Trabalho aprovado; folha pronta para pagamento automático.")
+            }
+            "payroll.issue" -> (job?.title ?: "") + " · " + t(lang, "nómina pagada a tu saldo", "folha paga no seu saldo")
             else -> ""
         }
         val body = if (detail.isNotBlank()) detail else t(
@@ -192,7 +205,7 @@ object Notifier {
         if (!shouldNotify(state, role, localId, type, payload)) return
         try {
             ensureChannels(context)
-            val (title, body) = describe(lang, type, payload)
+            val (title, body) = describe(lang, type, payload, state)
             val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle(title)

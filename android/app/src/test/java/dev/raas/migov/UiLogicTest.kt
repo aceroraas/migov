@@ -50,13 +50,21 @@ class UiLogicTest {
         assertEquals(30_000L, Repository.pollDelayMs(Roles.GOVERNMENT, waitingForState = false, minorPending = false, online = true))
         assertEquals(30_000L, Repository.pollDelayMs(Roles.BANK, waitingForState = false, minorPending = false, online = true))
         assertEquals(60_000L, Repository.pollDelayMs(Roles.GOVERNMENT, waitingForState = false, minorPending = false, online = false))
-        // Minor: no continuous polling when idle; short burst only while awaiting an adult answer.
-        assertEquals(300_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = false, online = true))
-        assertEquals(15_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = true))
-        assertEquals(30_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = false))
+        // Minor: one simple pull per minute, no aggressive bursts.
+        assertEquals(60_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = false, online = true))
+        assertEquals(60_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = true))
+        assertEquals(60_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = false))
         // Joining/recovering still waits quickly for the initial snapshot.
         assertEquals(2_500L, Repository.pollDelayMs(Roles.MINOR, waitingForState = true, minorPending = false, online = true))
         assertEquals(5_000L, Repository.pollDelayMs(Roles.BANK, waitingForState = true, minorPending = false, online = false))
+    }
+
+    @Test fun elapsedDurationIsReadableWithoutDates() {
+        assertEquals("1 día, 2 horas", formatDuration("es", (26L * 3600L + 5L * 60L) * 1000L))
+        assertEquals("3 horas, 15 min", formatDuration("es", (3L * 3600L + 15L * 60L) * 1000L))
+        assertEquals("45 min", formatDuration("es", 45L * 60L * 1000L))
+        assertEquals("menos de 1 min", formatDuration("es", 10_000L))
+        assertEquals("1 dia, 2 horas", formatDuration("pt", (26L * 3600L) * 1000L))
     }
 
     @Test fun outOfOrderFundingErrorsAreRetriedNotDropped() {

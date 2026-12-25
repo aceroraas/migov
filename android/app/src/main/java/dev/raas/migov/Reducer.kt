@@ -11,6 +11,7 @@ import java.math.BigDecimal
 import java.math.BigInteger
 import java.math.RoundingMode
 import java.time.Instant
+import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import kotlin.math.max
@@ -86,11 +87,21 @@ object Reducer {
     fun totalDebtCents(state: CountryState, minorId: String): Long =
         state.fines.filter { it.minorId == minorId }.sumOf { it.debtCents }
 
-    /** Payroll events Bank still has to issue automatically for Government-confirmed jobs. */
-    fun pendingPayroll(state: CountryState): List<Pair<String, String>> =
+    /** Payroll events Bank still has to issue automatically (only when their scheduled pay day is due). */
+    fun pendingPayroll(state: CountryState, atMillis: Long? = null): List<Pair<String, String>> =
         state.jobs.flatMap { job ->
-            job.instances.filter { it.status == InstanceStatus.CONFIRMED }.map { job.id to it.id }
+            job.instances.filter { inst ->
+                inst.status == InstanceStatus.CONFIRMED && (atMillis == null || inst.payAt <= atMillis)
+            }.map { job.id to it.id }
         }
+
+    private fun zoneOf(timezone: String): ZoneId = try { ZoneId.of(timezone) } catch (_: Exception) { ZoneId.of("America/Sao_Paulo") }
+
+    /** Next date on or after [base] whose ISO weekday (1=Mon..7=Sun) equals [isoDay]. */
+    private fun nextDateForDay(base: LocalDate, isoDay: Int): LocalDate {
+        val delta = ((isoDay - base.dayOfWeek.value) % 7 + 7) % 7
+        return base.plusDays(delta.toLong())
+    }
 
     /** Ledger entries that belong to a minor: own actions, their jobs, fines, payments and transfers only. */
     fun minorMovements(state: CountryState, minorId: String): List<LedgerEntry> {
@@ -717,37 +728,71 @@ object Reducer {
     private fun publishJob(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
         val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
-        if (s.jobs.any { it.id == id }) return fail(s, "duplicate_job")
+        if (s.jobs.any { it.id == id || it.seriesId == id }) return fail(s, "duplicate_job")
         val title = e.payload.reqStr("title") ?: return fail(s, "missing_title")
         val base = e.payload.long("baseCents") ?: return fail(s, "missing_baseCents")
         if (base <= 0) return fail(s, "invalid_base")
         val open = e.payload.bool("open") ?: false
         val plazas = e.payload.int("plazas") ?: 1
         if (plazas < 1 || plazas > 1000) return fail(s, "invalid_plazas")
+        val payMode = e.payload.reqStr("payMode") ?: "PAYROLL"
+        if (payMode !in listOf("DIRECT", "PAYROLL")) return fail(s, "invalid_paymode")
+        val payDay = e.payload.int("payDay") ?: 0
+        if (payDay !in 0..7) return fail(s, "invalid_payday")
+        val maxPerMinor = e.payload.int("maxPerMinor") ?: 1
+        if (maxPerMinor < 1 || maxPerMinor > 1000) return fail(s, "invalid_max_per_minor")
+        val repeatDays = (e.payload["repeatDays"] as? JsonArray)?.mapNotNull {
+            (it as? JsonPrimitive)?.intOrNull
+        }?.filter { it in 1..7 }?.distinct()?.sorted().orEmpty()
         val deadlineAt = e.payload.long("deadlineAt") ?: 0L
         val assignee = e.payload.str("assigneeId").takeIf { it.isNotBlank() }
         if (!open) {
             if (assignee == null || activeMinor(s, assignee) == null) return fail(s, "invalid_assignee")
         }
-        val commit = if (open) base * plazas.toLong() else base
-        if (commit < 0) return fail(s, "overflow")
+        val zone = zoneOf(s.timezone)
+        val baseDate = Instant.ofEpochMilli(e.createdAt).atZone(zone).toLocalDate()
+        val occurrences: List<Pair<String, Long>> = if (repeatDays.isEmpty()) {
+            listOf("" to deadlineAt)
+        } else {
+            repeatDays.map { day ->
+                val date = nextDateForDay(baseDate, day)
+                date.toString() to date.atTime(23, 59, 59).atZone(zone).toInstant().toEpochMilli()
+            }
+        }
+        val perCommit = if (open) base * plazas.toLong() else base
+        val totalCommit = try {
+            Math.multiplyExact(perCommit, occurrences.size.toLong())
+        } catch (_: ArithmeticException) {
+            return fail(s, "overflow")
+        }
         if (s.approvedMonth != monthKey(e.createdAt, s.timezone)) return fail(s, "budget_not_approved")
-        if (s.budgetAvailableCents < commit) return fail(s, "insufficient_budget")
-        val job = Job(
-            id = id, title = title, description = e.payload.str("description"),
-            baseCents = base, open = open, assigneeId = if (open) null else assignee,
-            plazas = if (open) plazas else 1, instances = emptyList(), active = true, cancelled = false,
-            createdBy = e.authorDeviceId, createdAt = e.createdAt, deadlineAt = deadlineAt,
-            captureTaxBps = s.taxBps, captureMaintenanceBps = s.maintenanceBps,
-            committedCents = commit
-        )
+        if (s.budgetAvailableCents < totalCommit) return fail(s, "insufficient_budget")
+        val newJobs = occurrences.mapIndexed { idx, (dateLabel, deadline) ->
+            val jid = if (occurrences.size == 1 && dateLabel.isBlank()) id else "$id-" + dateLabel.ifBlank { (idx + 1).toString() }
+            Job(
+                id = jid, title = title, description = e.payload.str("description"),
+                baseCents = base, open = open, assigneeId = if (open) null else assignee,
+                plazas = if (open) plazas else 1, instances = emptyList(), active = true, cancelled = false,
+                createdBy = e.authorDeviceId, createdAt = e.createdAt, deadlineAt = deadline,
+                captureTaxBps = s.taxBps, captureMaintenanceBps = s.maintenanceBps,
+                committedCents = perCommit,
+                payMode = payMode, payDay = payDay, repeatDays = repeatDays,
+                maxPerMinor = maxPerMinor,
+                seriesId = if (repeatDays.isNotEmpty()) id else ""
+            )
+        }
         var ns = s.copy(
-            jobs = s.jobs + job,
-            budgetAvailableCents = s.budgetAvailableCents - commit,
-            budgetCommittedCents = s.budgetCommittedCents + commit
+            jobs = s.jobs + newJobs,
+            budgetAvailableCents = s.budgetAvailableCents - totalCommit,
+            budgetCommittedCents = s.budgetCommittedCents + totalCommit
         )
         if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Trabajo publicado: $title (comprometido ${money(commit, s.currency)})", commit, refId = id)
+        val desc = if (repeatDays.isNotEmpty()) {
+            "Trabajos publicados: $title (${occurrences.size} fecha(s): " + occurrences.joinToString(", ") { it.first } + ", comprometido ${money(totalCommit, s.currency)})"
+        } else {
+            "Trabajo publicado: $title (comprometido ${money(totalCommit, s.currency)})"
+        }
+        ns = addLedger(ns, e, desc, totalCommit, refId = id)
         return ok(ns)
     }
 
@@ -767,6 +812,12 @@ object Reducer {
             val consumed = job.instances.count { it.status != InstanceStatus.REJECTED }
             if (consumed >= job.plazas) return fail(s, "no_plazas")
         }
+        // Weekly recurrence / repeat limit: count non-rejected instances across the whole series.
+        val groupId = job.seriesId.ifBlank { job.id }
+        val usedByMinor = s.jobs.filter { it.seriesId.ifBlank { it.id } == groupId }.sumOf { j ->
+            j.instances.count { it.minorId == e.authorDeviceId && it.status != InstanceStatus.REJECTED }
+        }
+        if (usedByMinor >= job.maxPerMinor.coerceAtLeast(1)) return fail(s, "max_instances_reached")
         val inst = JobInstance(id = e.eventId, minorId = e.authorDeviceId, status = InstanceStatus.ACCEPTED, acceptedAt = e.createdAt)
         val nj = job.copy(instances = job.instances + inst)
         var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })
@@ -800,14 +851,71 @@ object Reducer {
         val tax = job.captureTaxBps
         val extra = s.maintenanceAdjustments[inst.minorId] ?: 0L
         val maint = min(BPS - tax, job.captureMaintenanceBps + extra).coerceAtLeast(0)
+        var payAt = 0L
+        if (job.payMode == "PAYROLL" && job.payDay in 1..7) {
+            val zone = zoneOf(s.timezone)
+            val baseDate = Instant.ofEpochMilli(e.createdAt).atZone(zone).toLocalDate()
+            payAt = nextDateForDay(baseDate, job.payDay).atStartOfDay(zone).toInstant().toEpochMilli()
+        }
         val ni = inst.copy(
             status = InstanceStatus.CONFIRMED, percent = percent,
             confirmReason = e.payload.str("reason"), confirmedAt = e.createdAt,
+            payAt = payAt,
             inflationBps = s.inflationBps, taxBps = tax, maintenanceBps = maint
         )
         val nj = job.copy(instances = job.instances.map { if (it.id == instId) ni else it })
         var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })
-        ns = addLedger(ns, e, "Trabajo confirmado al $percent%: ${job.title}", refId = jobId)
+        if (job.payMode == "DIRECT") {
+            // Direct payment: Government approval pays the minor immediately in this same event.
+            return settlePayrollInstance(ns, jobId, instId, e, direct = true)
+        }
+        ns = addLedger(ns, e, "Trabajo confirmado al $percent%: ${job.title}" + if (payAt > 0) " (nómina programada ${java.time.LocalDate.ofInstant(Instant.ofEpochMilli(payAt), zoneOf(s.timezone))})" else "", refId = jobId)
+        return ok(ns)
+    }
+
+    /** Shared payroll/direct payout: computes gross/tax/maintenance/free, releases committed budget, pays real cash and credits the minor. */
+    private fun settlePayrollInstance(s: CountryState, jobId: String, instId: String, e: EventInput, direct: Boolean): ReduceOutcome {
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
+        if (inst.status != InstanceStatus.CONFIRMED) return fail(s, "invalid_status")
+        val base = job.baseCents
+        val gross = mulDiv3HalfUp(base, inst.percent.toLong(), BPS - inst.inflationBps, 100 * BPS)
+        var tax = mulDivHalfUp(gross, inst.taxBps, BPS)
+        if (tax > gross) tax = gross
+        var maint = mulDivHalfUp(gross, inst.maintenanceBps, BPS)
+        if (tax + maint > gross) maint = gross - tax
+        val free = gross - tax - maint
+        val rate = effectiveRatePpm(s, e.createdAt)
+        if (rate <= 0) return fail(s, "invalid_rate")
+        val real = countryToRealCents(gross, rate)
+        if (real > s.cajaCents) return fail(s, "insufficient_cash")
+        var ns = s.copy(
+            budgetCommittedCents = max(0, s.budgetCommittedCents - base),
+            budgetAvailableCents = s.budgetAvailableCents + (base - gross) + tax + maint,
+            cajaCents = s.cajaCents - real
+        )
+        val nj = job.copy(
+            instances = job.instances.map {
+                if (it.id == instId) it.copy(
+                    status = InstanceStatus.PAID, issuedAt = e.createdAt,
+                    grossCents = gross, taxCents = tax, maintenanceCents = maint, freeCents = free
+                ) else it
+            },
+            committedCents = max(0, job.committedCents - base)
+        )
+        ns = ns.copy(jobs = ns.jobs.map { if (it.id == jobId) nj else it })
+        val (credited, _) = creditFreeWithDebtRule(ns, inst.minorId, free)
+        ns = credited
+        val month = monthKey(e.createdAt, s.timezone)
+        ns = updateMinorStats(ns, month, inst.minorId) {
+            it.copy(
+                grossCents = it.grossCents + gross, taxCents = it.taxCents + tax,
+                maintenanceCents = it.maintenanceCents + maint, freeCreditedCents = it.freeCreditedCents + free
+            )
+        }
+        if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
+        val label = if (direct) "Pago directo" else "Nómina pagada"
+        ns = addLedger(ns, e, "$label: ${job.title} (bruto ${money(gross, s.currency)}, impuesto ${money(tax, s.currency)}, manutención ${money(maint, s.currency)}, libre ${money(free, s.currency)})", free, refId = instId)
         return ok(ns)
     }
 
@@ -859,40 +967,8 @@ object Reducer {
         val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
         val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
         if (inst.status != InstanceStatus.CONFIRMED) return fail(s, "invalid_status")
-        val base = job.baseCents
-        val gross = mulDiv3HalfUp(base, inst.percent.toLong(), BPS - inst.inflationBps, 100 * BPS)
-        var tax = mulDivHalfUp(gross, inst.taxBps, BPS)
-        if (tax > gross) tax = gross
-        var maint = mulDivHalfUp(gross, inst.maintenanceBps, BPS)
-        if (tax + maint > gross) maint = gross - tax
-        val free = gross - tax - maint
-
-        var ns = s.copy(
-            budgetCommittedCents = max(0, s.budgetCommittedCents - base),
-            budgetAvailableCents = s.budgetAvailableCents + (base - gross) + tax + maint
-        )
-        val nj = job.copy(
-            instances = job.instances.map {
-                if (it.id == instId) it.copy(
-                    status = InstanceStatus.PAID, issuedAt = e.createdAt,
-                    grossCents = gross, taxCents = tax, maintenanceCents = maint, freeCents = free
-                ) else it
-            },
-            committedCents = max(0, job.committedCents - base)
-        )
-        ns = ns.copy(jobs = ns.jobs.map { if (it.id == jobId) nj else it })
-        val (credited, _) = creditFreeWithDebtRule(ns, inst.minorId, free)
-        ns = credited
-        val month = monthKey(e.createdAt, s.timezone)
-        ns = updateMinorStats(ns, month, inst.minorId) {
-            it.copy(
-                grossCents = it.grossCents + gross, taxCents = it.taxCents + tax,
-                maintenanceCents = it.maintenanceCents + maint, freeCreditedCents = it.freeCreditedCents + free
-            )
-        }
-        if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Nómina pagada: ${job.title} (bruto ${money(gross, s.currency)}, impuesto ${money(tax, s.currency)}, manutención ${money(maint, s.currency)}, libre ${money(free, s.currency)})", free, refId = instId)
-        return ok(ns)
+        if (job.payMode == "PAYROLL" && inst.payAt > 0 && e.createdAt < inst.payAt) return fail(s, "payroll_not_due")
+        return settlePayrollInstance(s, jobId, instId, e, direct = false)
     }
 
     // ---- fines -----------------------------------------------------------

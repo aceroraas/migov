@@ -17,12 +17,14 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -146,7 +148,17 @@ fun MainScreen(ui: UiState, repo: Repository, lang: String) {
                     containerColor = MaterialTheme.colorScheme.surface,
                     titleContentColor = MaterialTheme.colorScheme.onSurface
                 ),
-                actions = {}
+                actions = {
+                    if (role == Roles.GOVERNMENT || role == Roles.BANK) {
+                        IconButton(onClick = { repo.refresh() }, enabled = !ui.syncing) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = t(lang, "Sincronizar ahora con el relay", "Sincronizar agora com o relay"),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
             )
         }
     ) { padding ->

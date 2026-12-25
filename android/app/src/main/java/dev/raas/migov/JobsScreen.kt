@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.FilterChip
@@ -70,10 +71,20 @@ private enum class JobsSection(val id: String, val icon: ImageVector) {
     PAYROLL("payroll", Icons.Default.Payments),
     MINE("mine", Icons.Default.Work),
     OPEN("open", Icons.Default.Work),
-    ALL("all", Icons.Default.Assignment)
+    ALL("all", Icons.Default.Assignment),
+    COMPLETED("completed", Icons.Default.CheckCircle)
 }
 
-private enum class JobFilter { ALL, REVIEW, PAYROLL, MINE, OPEN }
+private enum class JobFilter { ALL, REVIEW, PAYROLL, MINE, OPEN, COMPLETED }
+
+private fun isJobExpired(job: Job, now: Long): Boolean = job.deadlineAt in 1..now
+
+/** Completed/closed jobs or jobs without vacancies no longer belong in "Todos los trabajos". */
+private fun isJobCompleted(job: Job, now: Long): Boolean {
+    if (!job.active || job.cancelled || isJobExpired(job, now)) return true
+    return if (job.open) job.instances.count { it.status != InstanceStatus.REJECTED } >= job.plazas
+    else job.instances.isNotEmpty()
+}
 
 @Composable
 fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
@@ -90,9 +101,9 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
     var sectionId by remember { mutableStateOf<String?>(null) }
     var showGuide by remember { mutableStateOf(false) }
     val availableSections = buildList {
-        if (isGov) { add(JobsSection.PUBLISH); add(JobsSection.ACTIVE); add(JobsSection.REVIEW); add(JobsSection.ALL) }
-        if (isBank) { add(JobsSection.PAYROLL); if (JobsSection.ALL !in this) add(JobsSection.ALL) }
-        if (isMinor) { add(JobsSection.MINE); add(JobsSection.OPEN) }
+        if (isGov) { add(JobsSection.PUBLISH); add(JobsSection.ACTIVE); add(JobsSection.REVIEW); add(JobsSection.ALL); add(JobsSection.COMPLETED) }
+        if (isBank) { add(JobsSection.PAYROLL); if (JobsSection.ALL !in this) add(JobsSection.ALL); add(JobsSection.COMPLETED) }
+        if (isMinor) { add(JobsSection.MINE); add(JobsSection.OPEN); add(JobsSection.COMPLETED) }
         if (isEmpty()) add(JobsSection.ALL)
     }
     val section = availableSections.firstOrNull { it.id == sectionId }
@@ -100,11 +111,13 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
 
     if (section == null) {
         val jobs = st.jobs
+        val now = System.currentTimeMillis()
         val activeCount = jobs.sumOf { j -> j.instances.count { it.status == InstanceStatus.ACCEPTED } }
         val reviewCount = jobs.count { j -> j.instances.any { it.status == InstanceStatus.COMPLETED } }
         val payrollCount = jobs.count { j -> j.instances.any { it.status == InstanceStatus.CONFIRMED } }
-        val mineCount = jobs.count { j -> j.instances.any { it.minorId == myId } || j.assigneeId == myId }
-        val openCount = jobs.count { it.open && it.active && !it.cancelled }
+        val mineCount = jobs.count { j -> !isJobCompleted(j, now) && (j.instances.any { it.minorId == myId } || j.assigneeId == myId) }
+        val openCount = jobs.count { it.open && !isJobCompleted(it, now) }
+        val completedCount = jobs.count { isJobCompleted(it, now) }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -159,7 +172,7 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                         title = jobsSectionTitle(lang, sec),
                         subtitle = if (sec == JobsSection.ACTIVE) {
                             if (activeCount == 0) t(lang, "Nadie está trabajando ahora", "Ninguém está trabalhando agora") else t(lang, "$activeCount trabajo(s) en curso por menor", "$activeCount trabalho(s) em andamento por menor")
-                        } else jobsSectionSubtitle(lang, sec, reviewCount, payrollCount, mineCount, openCount),
+                        } else jobsSectionSubtitle(lang, sec, reviewCount, payrollCount, mineCount, openCount, completedCount),
                         onClick = { sectionId = sec.id },
                         tone = when (sec) {
                             JobsSection.REVIEW, JobsSection.PAYROLL -> if ((if (sec == JobsSection.REVIEW) reviewCount else payrollCount) > 0) Tone.WARNING else Tone.PRIMARY
@@ -176,9 +189,10 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
             JobsSection.ACTIVE -> ActiveJobsByMinorScreen(ui, lang, onBack)
             JobsSection.REVIEW -> JobsListScreen(ui, repo, lang, JobFilter.REVIEW, jobsSectionTitle(lang, JobsSection.REVIEW), jobsSectionSubtitle(lang, JobsSection.REVIEW, st.jobs.count { j -> j.instances.any { it.status == InstanceStatus.COMPLETED } }, 0, 0, 0), onBack)
             JobsSection.PAYROLL -> JobsListScreen(ui, repo, lang, JobFilter.PAYROLL, jobsSectionTitle(lang, JobsSection.PAYROLL), jobsSectionSubtitle(lang, JobsSection.PAYROLL, 0, st.jobs.count { j -> j.instances.any { it.status == InstanceStatus.CONFIRMED } }, 0, 0), onBack)
-            JobsSection.MINE -> JobsListScreen(ui, repo, lang, JobFilter.MINE, jobsSectionTitle(lang, JobsSection.MINE), t(lang, "Trabajos que aceptaste o tienes asignados.", "Trabalhos que você aceitou ou tem atribuídos."), onBack)
+            JobsSection.MINE -> JobsListScreen(ui, repo, lang, JobFilter.MINE, jobsSectionTitle(lang, JobsSection.MINE), t(lang, "Tus trabajos activos o asignados.", "Seus trabalhos ativos ou atribuídos."), onBack)
             JobsSection.OPEN -> JobsListScreen(ui, repo, lang, JobFilter.OPEN, jobsSectionTitle(lang, JobsSection.OPEN), t(lang, "Trabajos abiertos con plazas disponibles.", "Trabalhos abertos com vagas disponíveis."), onBack)
-            JobsSection.ALL -> JobsListScreen(ui, repo, lang, JobFilter.ALL, jobsSectionTitle(lang, JobsSection.ALL), t(lang, "Todos los trabajos y sus entregas.", "Todos os trabalhos e suas entregas."), onBack)
+            JobsSection.ALL -> JobsListScreen(ui, repo, lang, JobFilter.ALL, jobsSectionTitle(lang, JobsSection.ALL), t(lang, "Trabajos activos con vacantes disponibles.", "Trabalhos ativos com vagas disponíveis."), onBack)
+            JobsSection.COMPLETED -> JobsListScreen(ui, repo, lang, JobFilter.COMPLETED, jobsSectionTitle(lang, JobsSection.COMPLETED), if (isMinor) t(lang, "Tus trabajos terminados; solo ves lo tuyo.", "Seus trabalhos concluídos; você vê só o seu.") else if (isGov) t(lang, "Trabajos hechos, sin vacantes o cerrados, con quién los hizo.", "Trabalhos feitos, sem vagas ou fechados, com quem os fez.") else t(lang, "Trabajos cerrados o sin vacantes.", "Trabalhos fechados ou sem vagas."), onBack)
         }
     }
 
@@ -207,16 +221,18 @@ private fun jobsSectionTitle(lang: String, section: JobsSection): String = when 
     JobsSection.MINE -> t(lang, "Mis trabajos", "Meus trabalhos")
     JobsSection.OPEN -> t(lang, "Trabajos abiertos", "Trabalhos abertos")
     JobsSection.ALL -> t(lang, "Todos los trabajos", "Todos os trabalhos")
+    JobsSection.COMPLETED -> t(lang, "Trabajos completados", "Trabalhos concluídos")
 }
 
-private fun jobsSectionSubtitle(lang: String, section: JobsSection, review: Int, payroll: Int, mine: Int, open: Int): String = when (section) {
+private fun jobsSectionSubtitle(lang: String, section: JobsSection, review: Int, payroll: Int, mine: Int, open: Int, completed: Int = 0): String = when (section) {
     JobsSection.PUBLISH -> t(lang, "Crear una tarea y comprometer su pago", "Criar uma tarefa e comprometer seu pagamento")
     JobsSection.ACTIVE -> t(lang, "Quién está trabajando en qué y desde cuándo", "Quem está trabalhando em quê e desde quando")
     JobsSection.REVIEW -> if (review == 0) t(lang, "Nada pendiente por confirmar", "Nada pendente para confirmar") else t(lang, "$review entrega(s) esperando revisión", "$review entrega(s) aguardando revisão")
     JobsSection.PAYROLL -> if (payroll == 0) t(lang, "Nada pendiente de pago", "Nada pendente de pagamento") else t(lang, "$payroll trabajo(s) listo(s) para pagar", "$payroll trabalho(s) pronto(s) para pagar")
     JobsSection.MINE -> t(lang, "$mine trabajo(s) tuyos o asignados", "$mine trabalho(s) seus ou atribuídos")
     JobsSection.OPEN -> t(lang, "$open trabajo(s) abierto(s)", "$open trabalho(s) aberto(s)")
-    JobsSection.ALL -> t(lang, "Lista completa e historial de entregas", "Lista completa e histórico de entregas")
+    JobsSection.ALL -> t(lang, "Solo trabajos activos; los hechos van a Completados", "Só trabalhos ativos; os feitos vão para Concluídos")
+    JobsSection.COMPLETED -> if (completed == 0) t(lang, "Sin trabajos completados", "Sem trabalhos concluídos") else t(lang, "$completed trabajo(s) hechos, sin vacantes o cerrados", "$completed trabalho(s) feitos, sem vagas ou fechados")
 }
 
 @Composable
@@ -423,14 +439,25 @@ private fun JobsListScreen(
     var localError by remember { mutableStateOf<String?>(null) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
 
+    val now = System.currentTimeMillis()
+    val completedJob = { job: Job -> isJobCompleted(job, now) }
+    val minorCanSeeJob = { job: Job ->
+        !isMinor || job.open || job.assigneeId == myId || job.instances.any { it.minorId == myId }
+    }
     val visibleJobs = st.jobs.reversed().filter { job ->
-        when (filter) {
-            JobFilter.ALL -> true
+        val byFilter = when (filter) {
+            // "Todos los trabajos" excludes completed / no-vacancy / expired / cancelled jobs.
+            JobFilter.ALL -> !completedJob(job)
             JobFilter.REVIEW -> job.instances.any { it.status == InstanceStatus.COMPLETED }
             JobFilter.PAYROLL -> job.instances.any { it.status == InstanceStatus.CONFIRMED }
-            JobFilter.MINE -> job.instances.any { it.minorId == myId } || job.assigneeId == myId
-            JobFilter.OPEN -> job.open && job.active && !job.cancelled
+            JobFilter.MINE -> !completedJob(job) && (job.instances.any { it.minorId == myId } || job.assigneeId == myId)
+            JobFilter.OPEN -> job.open && !completedJob(job) && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas
+            JobFilter.COMPLETED -> {
+                if (isMinor) completedJob(job) && job.instances.any { it.minorId == myId }
+                else completedJob(job)
+            }
         }
+        byFilter && minorCanSeeJob(job)
     }
 
     LazyColumn(
@@ -459,14 +486,16 @@ private fun JobsListScreen(
                         JobFilter.PAYROLL -> "No hay trabajos confirmados esperando pago."
                         JobFilter.MINE -> "Todavía no tienes trabajos asignados ni aceptados."
                         JobFilter.OPEN -> "No hay trabajos abiertos con plazas."
-                        else -> "Todavía no hay trabajos publicados."
+                        JobFilter.COMPLETED -> if (isMinor) "Todavía no tienes trabajos completados." else "Todavía no hay trabajos completados."
+                        else -> "No hay trabajos activos con vacantes."
                     },
                     when (filter) {
                         JobFilter.REVIEW -> "Não há entregas aguardando confirmação."
                         JobFilter.PAYROLL -> "Não há trabalhos confirmados aguardando pagamento."
                         JobFilter.MINE -> "Você ainda não tem trabalhos atribuídos nem aceitos."
                         JobFilter.OPEN -> "Não há trabalhos abertos com vagas."
-                        else -> "Ainda não há trabalhos publicados."
+                        JobFilter.COMPLETED -> if (isMinor) "Você ainda não tem trabalhos concluídos." else "Ainda não há trabalhos concluídos."
+                        else -> "Não há trabalhos ativos com vagas."
                     }
                 )
             }
@@ -474,6 +503,14 @@ private fun JobsListScreen(
         items(visibleJobs, key = { it.id }) { job ->
             val activeInstanceStatuses = setOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED)
             val myInstances = job.instances.filter { it.minorId == myId }
+            // Privacy: only Government sees all participants. A minor only sees their own instances;
+            // Bank only sees participants in the focused "Nómina por pagar" list (confirmed payroll).
+            val visibleInstances = when {
+                isMinor -> myInstances
+                isGov -> job.instances
+                isBank && filter == JobFilter.PAYROLL -> job.instances.filter { it.status == InstanceStatus.CONFIRMED }
+                else -> emptyList()
+            }
             val canAccept = isMinor && me?.settled != true && job.active && !job.cancelled &&
                 !(job.deadlineAt > 0 && System.currentTimeMillis() > job.deadlineAt) &&
                 (if (job.open) {
@@ -550,11 +587,15 @@ private fun JobsListScreen(
                     Text(t(lang, "Comprometido: ", "Comprometido: ") + fmtMoney(job.committedCents, st.currency), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
 
-                if (job.instances.isNotEmpty()) {
+                if (visibleInstances.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
-                    Text(t(lang, "Entregas", "Entregas"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (isMinor) t(lang, "Mi entrega", "Minha entrega") else t(lang, "Entregas", "Entregas"),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
-                job.instances.forEach { inst ->
+                visibleInstances.forEach { inst ->
                     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(

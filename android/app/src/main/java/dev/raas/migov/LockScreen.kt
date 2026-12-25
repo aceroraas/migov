@@ -52,6 +52,7 @@ private fun PinKey(modifier: Modifier = Modifier, onClick: () -> Unit, content: 
 @Composable
 fun LockScreen(ui: UiState, repo: Repository, lang: String) {
     val id = ui.identity
+    val meRole = ui.state?.members?.firstOrNull { it.deviceId == id?.deviceId }?.role ?: id?.role
     var pin by remember { mutableStateOf("") }
     var confirmReset by remember { mutableStateOf(false) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -166,12 +167,26 @@ fun LockScreen(ui: UiState, repo: Repository, lang: String) {
                 }
             }
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = { confirmReset = true }) {
-                Text(t(lang, "Olvidé mi PIN", "Esqueci meu PIN"))
+            if (meRole == Roles.MINOR) {
+                Text(
+                    t(
+                        lang,
+                        "¿Olvidaste tu PIN? Un menor no puede borrar este dispositivo; pide a Gobierno un código de recuperación.",
+                        "Esqueceu seu PIN? Um menor não pode apagar este aparelho; peça ao Governo um código de recuperação."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+            } else {
+                TextButton(onClick = { confirmReset = true }) {
+                    Text(t(lang, "Olvidé mi PIN", "Esqueci meu PIN"))
+                }
             }
         }
     }
-    if (confirmReset) {
+    if (confirmReset && meRole != Roles.MINOR) {
         ConfirmDialog(
             title = t(lang, "¿Restablecer este dispositivo?", "Redefinir este aparelho?"),
             message = t(lang, "Se borrarán los datos de este perfil. Si tienes una copia de seguridad, podrás restaurarla después.", "Os dados deste perfil serão apagados. Se tiver um backup, poderá restaurá-lo depois."),

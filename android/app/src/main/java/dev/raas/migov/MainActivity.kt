@@ -39,6 +39,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         repoRef.setAppForeground(true)
+        // Opening the app refreshes immediately (especially useful for the minor account).
+        repoRef.refresh()
     }
 
     override fun onStop() {

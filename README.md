@@ -6,6 +6,7 @@ Documentos:
 - [`Sistema familiar de banco y gobierno - propuesta ajustada.md`](Sistema%20familiar%20de%20banco%20y%20gobierno%20-%20propuesta%20ajustada.md) — reglas de negocio.
 - [`PROTOCOL.md`](PROTOCOL.md) — contrato del relay y firma/cifrado de sobres (agnóstico de proveedor).
 - [`android/DOMAIN.md`](android/DOMAIN.md) — modelo de dominio y reducer del MVP.
+- [`FUTURO.md`](FUTURO.md) — ideas a evaluar a futuro (control parental del dispositivo, no implementado aún).
 
 ## Estructura
 
@@ -26,6 +27,17 @@ curl http://127.0.0.1:8090/healthz   # solo dentro de la red docker; público v�
 ```
 
 El compose no publica puertos al host: Caddy lo alcanza como `migov-relay:8090` dentro de `infra_default`.
+
+### Relay propio (opcional)
+
+La app viene por defecto apuntando al relay público de la familia: **`https://migov.raasdev.xyz`**. No necesitas montar nada para usarla. Si quieres tu **propio relay**:
+
+1. Descarga un binario del release `relay-v1.1.0` en GitHub (`migov-relay-linux-amd64` o `migov-relay-linux-arm64`), o compílalo con `cd backend && go build -o relay .`, o usa el `deploy/docker-compose.yml` con Docker.
+2. Ejecútalo con `DB_PATH=/ruta/relay.db LISTEN_ADDR=:8090 ./migov-relay-linux-amd64` (detrás de HTTPS/Caddy o en tu LAN con `http://`).
+3. En la app, el miembro de **Gobierno** o **Banco** cambia la URL en **Ajustes → Conexión → URL del relay** antes de crear el país o invitar. La invitación (`migov1:...`) lleva la `relayUrl`, así que los nuevos miembros y recuperaciones usan automáticamente ese relay. Los menores no configuran URL: la reciben en la invitación.
+4. El relay es agnóstico y sin lógica de negocio: solo guarda sobres cifrados; puedes cambiar de relay cuando quieras desde Ajustes (los dispositivos deben usar el mismo para encontrarse).
+
+El release del relay incluye binarios estáticos Linux amd64/arm64 y las instrucciones de compilación Docker/Go.
 
 ### Caddy y Cloudflare Tunnel
 
@@ -49,7 +61,7 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.0.0`, minSdk 26, targetSdk 34.
+APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.1.0`, minSdk 26, targetSdk 34.
 
 - Onboarding por pasos: Acceder → perfil (Gobierno / Banco / Cliente) → crear país (wizard full-screen, solo Gobierno) o unirse con invitación por QR **o** código `migov1:...` (uno u otro). El menor registra nombre, edad y foto opcional; su documento ficticio se genera solo.
 - Recuperación de acceso: si un miembro pierde el teléfono, Gobierno o Banco genera un código firmado de un solo uso y 24 h (`migovr1:...`); en el dispositivo nuevo se escanea en Acceder → “¿Perdiste el acceso? Recuperar cuenta” y los datos (rol, saldos, multas e historial) se descargan automáticamente. El dispositivo anterior queda fuera.
@@ -60,8 +72,9 @@ APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.0.0`, minSdk 26
 - Guías por módulo: cada pestaña tiene una guía de primera vez, botón de ayuda (?) y explicaciones por ajuste; “Ver guías de nuevo” en Ajustes.
 - Protocolo de firma v2: el sobre incluye `payloadHashes` (SHA-256 de cada ciphertext) firmados; el relay recorta los payloads ajenos en el inbox sin romper la verificación del receptor.
 - Banner sin conexión: “Servidor caído” indica cuántos cambios locales están pendientes de enviar (`pendingOutboxCount`). PIN local: bloqueo de 60 s tras 5 intentos fallidos (también para el PIN aprobatorio). Las acciones importantes (publicar trabajos, aprobar/validar/pagar pagos, aprobar presupuesto, mover caja, cambiar tasa/roles, recuperar miembros, liquidar cuentas y crear invitaciones o códigos de recuperación) piden siempre el PIN aunque el modo local sea Permitir.
+- Pagos configurables: el Banco define métodos de pago y sus formularios dinámicos (texto, número, texto largo o foto) desde Banco → Métodos de pago. Pix admite código copia e cola o foto temporal del QR; la foto solo la ve el Banco y se borra al resolver el pago. El menor ve sus pagos en curso, aprobados y rechazados con totales; tras la aprobación de Gobierno ya no puede cancelar.
 - Interfaz por secciones: Ajustes, Gobierno, Banco y Trabajos son un menú propio y cada sección abre su pantalla dedicada con cabecera de regreso (idioma, dispositivo, aprobación, sincronización, guías, copia, conexión y zona peligrosa; presupuesto, reglas, manutención, inflación y cierre; caja, tasa, pagos por liquidar, cierre y liquidación; publicar, entregas por revisar, nómina y listados).
-- Sincronización: loop en primer plano (5 s en línea / 10 s sin red; 2,5 s mientras espera la descarga inicial o una recuperación) + servicio en primer plano tipo mensajería (`SyncService`, sondeo ~8 s con notificación persistente, sigue activo con la app en segundo plano y con la pantalla de PIN bloqueada) + WorkManager cada 15 min + reinicio tras arranque (`BootReceiver`); sin FCM. Las notificaciones de avisos se piden con `POST_NOTIFICATIONS` y se enrutan por rol/evento (p. ej. pago solicitado → Gobierno; aprobado → Banco y menor; multa → menor; caja/tasa/cierre → Gobierno y Banco).
+- Sincronización y batería: el servicio en primer plano (`SyncService`) mantiene el proceso vivo como mensajería, pero **el sondeo lo marca el rol** (`Repository.pollDelayMs`): Gobierno y Banco consultan el relay **cada 30 s en línea** (60 s sin red); el Menor **no consulta continuamente en reposo** (respaldo cada 5 min, y sincroniza al abrir la app o antes de pedir algo para estar al día); si el Menor tiene una solicitud, apelación, transferencia o trabajo esperando respuesta de un adulto, hace un sondeo corto cada 15 s hasta que se resuelve. Cada sincronización en línea hace una petición directa al buzón (y ACK solo si hay eventos); `/healthz` solo se consulta al estar desconectado/desconocido. WorkManager cada 15 min y `BootReceiver` tras reiniciar; sin FCM. Notificaciones por rol/evento con `POST_NOTIFICATIONS` (pago solicitado → Gobierno; aprobado → Banco y menor; multa → menor; caja/tasa/cierre → Gobierno y Banco).
 - URL del relay configurable en Ajustes (por defecto `https://migov.raasdev.xyz`); permite `http://` en red local (`usesCleartextTraffic=true`).
 - La app avisa con banner “Servidor caído” cuando `/healthz` o la sincronización fallan y encola las acciones en el outbox local.
 - Invitaciones por QR/código firmado (vence 7 días, un solo uso); credenciales locales cifradas con Android Keystore.
@@ -74,5 +87,5 @@ APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.0.0`, minSdk 26
 - Todos los miembros reciben los eventos cifrados por dispositivo; la UI limita lo que cada rol ve. Un dispositivo revocado tras recuperación es rechazado por clave aunque siga recibiendo eventos.
 - La recuperación no revoca explícitamente el dispositivo anterior en el relay; deja de poder firmar eventos válidos porque su clave ya no coincide con el miembro activo.
 - Los snapshots de `state.sync` recortan historial de visualización (300 entradas de ledger, 24 cierres y 24 trackers) para caber en el límite del relay.
-- Sin FCM: la sincronización usa long-poll en primer plano y WorkManager en segundo plano.
+- Sin FCM: la sincronización usa sondeo directo al relay según rol (30 s adultos), servicio en primer plano y WorkManager como respaldo.
 - El relay es agnóstico: la app habla el contrato de `PROTOCOL.md`; para Firebase basta un adaptador que exponga los mismos endpoints o un `RelayTransport` nuevo.

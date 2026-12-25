@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -66,8 +67,15 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
     val meRole = st?.members?.firstOrNull { it.deviceId == id?.deviceId && it.active }?.role ?: Roles.OBSERVER
     if (!Roles.canSeeModule(meRole, "settings")) return
 
+    val allowedSections = remember(meRole) {
+        when (meRole) {
+            // Minors cannot approve changes, manage backup/relay or reset this device.
+            Roles.MINOR -> listOf(SettingsSection.LANGUAGE, SettingsSection.DEVICE, SettingsSection.GUIDES)
+            else -> SettingsSection.values().toList()
+        }
+    }
     var sectionId by remember { mutableStateOf<String?>(null) }
-    val section = SettingsSection.values().firstOrNull { it.id == sectionId }
+    val section = allowedSections.firstOrNull { it.id == sectionId }
     BackHandler(enabled = section != null) { sectionId = null }
 
     if (section == null) {
@@ -75,6 +83,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
             ui = ui,
             lang = lang,
             role = meRole,
+            allowedSections = allowedSections,
             onOpen = { sectionId = it.id }
         )
         return
@@ -83,7 +92,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
     val onBack = { sectionId = null }
     when (section) {
         SettingsSection.LANGUAGE -> SettingsLanguageScreen(lang, repo, onBack)
-        SettingsSection.DEVICE -> SettingsDeviceScreen(ui, lang, role = meRole, onBack = onBack)
+        SettingsSection.DEVICE -> SettingsDeviceScreen(ui, repo, lang, role = meRole, onBack = onBack)
         SettingsSection.APPROVAL -> SettingsApprovalScreen(ui, repo, lang, onBack)
         SettingsSection.SYNC -> SettingsSyncScreen(ui, repo, lang, role = meRole, onBack = onBack)
         SettingsSection.GUIDES -> SettingsGuidesScreen(repo, lang, onBack)
@@ -109,8 +118,10 @@ private fun SettingsHub(
     ui: UiState,
     lang: String,
     role: String,
+    allowedSections: List<SettingsSection>,
     onOpen: (SettingsSection) -> Unit
 ) {
+    fun allows(section: SettingsSection) = section in allowedSections
     val st = ui.state
     val id = ui.identity
     val bankMember = st?.members?.firstOrNull { it.role == Roles.BANK && it.active }
@@ -161,15 +172,19 @@ private fun SettingsHub(
         }
 
         item { SettingsMenuLabel(lang, t(lang, "Cuenta y seguridad", "Conta e segurança")) }
-        item {
+        if (allows(SettingsSection.DEVICE)) item {
             ActionRow(
                 icon = SettingsSection.DEVICE.icon,
                 title = t(lang, "Este dispositivo", "Este aparelho"),
-                subtitle = roleName(lang, role) + " · " + t(lang, "rol, permisos y recuperación", "papel, permissões e recuperação"),
+                subtitle = if (role == Roles.MINOR) {
+                    t(lang, "Tu foto, perfil y recuperación", "Sua foto, perfil e recuperação")
+                } else {
+                    roleName(lang, role) + " · " + t(lang, "rol, permisos y recuperación", "papel, permissões e recuperação")
+                },
                 onClick = { onOpen(SettingsSection.DEVICE) }
             )
         }
-        item {
+        if (allows(SettingsSection.APPROVAL)) item {
             ActionRow(
                 icon = SettingsSection.APPROVAL.icon,
                 title = t(lang, "Aprobación de cambios", "Aprovação de mudanças"),
@@ -177,7 +192,7 @@ private fun SettingsHub(
                 onClick = { onOpen(SettingsSection.APPROVAL) }
             )
         }
-        if (role == Roles.GOVERNMENT && st != null) {
+        if (allows(SettingsSection.SYNC) && role == Roles.GOVERNMENT && st != null) {
             item {
                 ActionRow(
                     icon = SettingsSection.SYNC.icon,
@@ -196,7 +211,7 @@ private fun SettingsHub(
         }
 
         item { SettingsMenuLabel(lang, t(lang, "Preferencias y datos", "Preferências e dados")) }
-        item {
+        if (allows(SettingsSection.LANGUAGE)) item {
             ActionRow(
                 icon = SettingsSection.LANGUAGE.icon,
                 title = t(lang, "Idioma", "Idioma"),
@@ -204,7 +219,7 @@ private fun SettingsHub(
                 onClick = { onOpen(SettingsSection.LANGUAGE) }
             )
         }
-        item {
+        if (allows(SettingsSection.GUIDES)) item {
             ActionRow(
                 icon = SettingsSection.GUIDES.icon,
                 title = t(lang, "Guías", "Guias"),
@@ -212,7 +227,7 @@ private fun SettingsHub(
                 onClick = { onOpen(SettingsSection.GUIDES) }
             )
         }
-        item {
+        if (allows(SettingsSection.BACKUP)) item {
             ActionRow(
                 icon = SettingsSection.BACKUP.icon,
                 title = t(lang, "Copia de seguridad", "Backup"),
@@ -220,7 +235,7 @@ private fun SettingsHub(
                 onClick = { onOpen(SettingsSection.BACKUP) }
             )
         }
-        item {
+        if (allows(SettingsSection.CONNECTION)) item {
             ActionRow(
                 icon = SettingsSection.CONNECTION.icon,
                 title = t(lang, "Conexión", "Conexão"),
@@ -230,15 +245,17 @@ private fun SettingsHub(
             )
         }
 
-        item { SettingsMenuLabel(lang, t(lang, "Zona peligrosa", "Zona de perigo")) }
-        item {
-            ActionRow(
-                icon = SettingsSection.DANGER.icon,
-                title = t(lang, "Restablecer este dispositivo", "Redefinir este aparelho"),
-                subtitle = t(lang, "Borra datos, claves e identidad locales", "Apaga dados, chaves e identidade locais"),
-                onClick = { onOpen(SettingsSection.DANGER) },
-                tone = Tone.DANGER
-            )
+        if (allows(SettingsSection.DANGER)) {
+            item { SettingsMenuLabel(lang, t(lang, "Zona peligrosa", "Zona de perigo")) }
+            item {
+                ActionRow(
+                    icon = SettingsSection.DANGER.icon,
+                    title = t(lang, "Restablecer este dispositivo", "Redefinir este aparelho"),
+                    subtitle = t(lang, "Borra datos, claves e identidad locales", "Apaga dados, chaves e identidade locais"),
+                    onClick = { onOpen(SettingsSection.DANGER) },
+                    tone = Tone.DANGER
+                )
+            }
         }
         item {
             Text(
@@ -292,9 +309,27 @@ private fun SettingsLanguageScreen(lang: String, repo: Repository, onBack: () ->
 }
 
 @Composable
-private fun SettingsDeviceScreen(ui: UiState, lang: String, role: String, onBack: () -> Unit) {
+private fun SettingsDeviceScreen(ui: UiState, repo: Repository, lang: String, role: String, onBack: () -> Unit) {
     val st = ui.state
     val id = ui.identity
+    val me = st?.members?.firstOrNull { it.deviceId == id?.deviceId }
+    val context = LocalContext.current
+    val photoLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            loadAvatarBase64(context, uri)?.let { b64 ->
+                repo.proposeChange(
+                    type = "member.avatar",
+                    payload = jsonObj("avatar" to b64.take(20000)),
+                    title = t(lang, "Cambiar tu foto", "Trocar sua foto"),
+                    impacts = listOf(
+                        t(lang, "Tu foto de perfil se actualiza y se comparte con la familia.", "Sua foto de perfil é atualizada e compartilhada com a família."),
+                        t(lang, "Solo cambia la foto; no toca saldos, roles ni permisos.", "Só muda a foto; não toca saldos, papéis nem permissões.")
+                    ),
+                    confirmLabel = t(lang, "Guardar foto", "Salvar foto")
+                )
+            }
+        }
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -312,9 +347,9 @@ private fun SettingsDeviceScreen(ui: UiState, lang: String, role: String, onBack
         item {
             SectionCard(title = t(lang, "Perfil", "Perfil")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Avatar(id?.name ?: "?", size = 44.dp)
+                    Avatar(me?.name ?: id?.name ?: "?", me?.avatar.orEmpty(), size = 60.dp)
                     Spacer(Modifier.width(12.dp))
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(
                             "${id?.name ?: "—"} · ${roleName(lang, id?.role ?: "")}",
                             style = MaterialTheme.typography.titleMedium,
@@ -322,6 +357,33 @@ private fun SettingsDeviceScreen(ui: UiState, lang: String, role: String, onBack
                         )
                         if (st != null) {
                             Text(st.name, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+                if (role != Roles.OBSERVER && me != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        t(lang, "Tu foto se muestra en Inicio y en las listas de la familia.", "Sua foto aparece no Início e nas listas da família."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { photoLauncher.launch("image/*") }) {
+                            Text(if (me.avatar.isBlank()) t(lang, "Poner foto", "Colocar foto") else t(lang, "Cambiar foto", "Trocar foto"))
+                        }
+                        if (me.avatar.isNotBlank()) {
+                            OutlinedButton(onClick = {
+                                repo.proposeChange(
+                                    type = "member.avatar",
+                                    payload = jsonObj("avatar" to ""),
+                                    title = t(lang, "Quitar tu foto", "Remover sua foto"),
+                                    impacts = listOf(t(lang, "Tu foto de perfil se elimina; el resto de tus datos no cambia.", "Sua foto de perfil é removida; o resto dos seus dados não muda.")),
+                                    confirmLabel = t(lang, "Quitar foto", "Remover foto")
+                                )
+                            }) {
+                                Text(t(lang, "Quitar foto", "Remover foto"))
+                            }
                         }
                     }
                 }

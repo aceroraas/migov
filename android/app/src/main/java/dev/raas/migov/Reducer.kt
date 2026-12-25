@@ -1,12 +1,15 @@
 package dev.raas.migov
 
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.math.BigDecimal
 import java.math.BigInteger
+import java.math.RoundingMode
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
@@ -83,6 +86,29 @@ object Reducer {
     fun totalDebtCents(state: CountryState, minorId: String): Long =
         state.fines.filter { it.minorId == minorId }.sumOf { it.debtCents }
 
+    /** Payroll events Bank still has to issue automatically for Government-confirmed jobs. */
+    fun pendingPayroll(state: CountryState): List<Pair<String, String>> =
+        state.jobs.flatMap { job ->
+            job.instances.filter { it.status == InstanceStatus.CONFIRMED }.map { job.id to it.id }
+        }
+
+    /** Ledger entries that belong to a minor: own actions, their jobs, fines, payments and transfers only. */
+    fun minorMovements(state: CountryState, minorId: String): List<LedgerEntry> {
+        val jobIds = state.jobs.filter { it.assigneeId == minorId || it.instances.any { i -> i.minorId == minorId } }.map { it.id }.toSet()
+        val instanceIds = state.jobs.flatMap { it.instances }.filter { it.minorId == minorId }.map { it.id }.toSet()
+        val fineIds = state.fines.filter { it.minorId == minorId }.map { it.id }.toSet()
+        val paymentIds = state.paymentRequests.filter { it.minorId == minorId }.map { it.id }.toSet()
+        val transferIds = state.transfers.filter { it.fromId == minorId || it.toId == minorId }.map { it.id }.toSet()
+        return state.ledger.filter { e ->
+            e.actorId == minorId ||
+                (e.type == "payroll.issue" && e.refId in instanceIds) ||
+                (e.type.startsWith("job.") && e.refId in jobIds) ||
+                (e.type.startsWith("fine.") && e.refId in fineIds) ||
+                (e.type.startsWith("payment.") && e.refId in paymentIds) ||
+                (e.type.startsWith("transfer.") && e.refId in transferIds)
+        }
+    }
+
     fun hasBlockingFine(state: CountryState, minorId: String): Boolean =
         state.fines.any { it.minorId == minorId && (it.status == FineStatus.PENDING || it.status == FineStatus.APPEAL_PENDING) }
 
@@ -92,6 +118,12 @@ object Reducer {
         return BigInteger.valueOf(a).multiply(BigInteger.valueOf(b))
             .add(BigInteger.valueOf(divisor / 2))
             .divide(BigInteger.valueOf(divisor)).toLong()
+    }
+
+    /** Human-readable money for ledger descriptions (cents -> 2 decimals + currency). */
+    fun money(cents: Long, currency: String = ""): String {
+        val v = BigDecimal.valueOf(cents).movePointLeft(2).setScale(2, RoundingMode.HALF_UP).toPlainString()
+        return if (currency.isBlank()) v else "$v $currency"
     }
 
     fun realToCountryCents(realCents: Long, ratePpm: Long): Long = mulDivHalfUp(realCents, ratePpm, PPM)
@@ -219,7 +251,9 @@ object Reducer {
                 "member.added" -> addMember(state, event)
                 "member.role.set" -> setMemberRole(state, event)
                 "member.update" -> updateMember(state, event)
+                "member.avatar" -> updateOwnAvatar(state, event)
                 "member.recover" -> recoverMember(state, event)
+                "member.delete" -> deleteMember(state, event)
                 "member.join.request" -> fail(state, "not_state_event")
                 "rules.set" -> setRules(state, event)
                 "maintenance.adjust" -> adjustMaintenance(state, event)
@@ -245,6 +279,8 @@ object Reducer {
                 "payment.gov" -> govPayment(state, event)
                 "payment.bank" -> bankPayment(state, event)
                 "payment.settle" -> settlePayment(state, event)
+                "payment.method.save" -> savePaymentMethod(state, event)
+                "payment.method.delete" -> deletePaymentMethod(state, event)
                 "transfer.request" -> requestTransfer(state, event)
                 "transfer.execute" -> executeTransfer(state, event)
                 "transfer.reject" -> rejectTransfer(state, event)
@@ -329,6 +365,19 @@ object Reducer {
             "Rol de ${target.name}: ${target.role} → $newRole" + if (reason.isNotBlank()) " ($reason)" else "",
             refId = memberId
         )
+        return ok(ns)
+    }
+
+    /** Any writable member (including a minor) may change only their own profile photo. */
+    private fun updateOwnAvatar(s: CountryState, e: EventInput): ReduceOutcome {
+        val author = member(s, e.authorDeviceId) ?: return fail(s, "author_not_member")
+        if (author.role == Roles.OBSERVER) return fail(s, "forbidden")
+        if (author.settled) return fail(s, "forbidden_or_status")
+        val avatar = e.payload.str("avatar").trim()
+        if (avatar.length > 20000) return fail(s, "invalid_member_fields")
+        val updated = author.copy(avatar = avatar)
+        var ns = s.copy(members = s.members.map { if (it.deviceId == author.deviceId) updated else it })
+        ns = addLedger(ns, e, "Foto de ${author.name} " + (if (avatar.isBlank()) "eliminada" else "actualizada"), refId = author.deviceId)
         return ok(ns)
     }
 
@@ -453,6 +502,56 @@ object Reducer {
         )
     }
 
+    /**
+     * Government removes an active member. Their free balance is either erased or returned to
+     * the country's available budget. Pending payments/transfers/jobs/open fines must be resolved
+     * first so no reservation or obligation is lost.
+     */
+    private fun deleteMember(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val memberId = e.payload.reqStr("memberId") ?: return fail(s, "missing_memberId")
+        val target = s.members.firstOrNull { it.deviceId == memberId && it.active } ?: return fail(s, "member_not_found")
+        if (target.deviceId == e.authorDeviceId) return fail(s, "cannot_delete_self")
+        if (target.role == Roles.GOVERNMENT && s.members.count { it.role == Roles.GOVERNMENT && it.active } <= 1) {
+            return fail(s, "last_government")
+        }
+        val moneyAction = e.payload.reqStr("moneyAction") ?: return fail(s, "missing_money_action")
+        if (moneyAction !in listOf("erase", "budget")) return fail(s, "invalid_money_action")
+        val acc = s.accounts[memberId]
+        val free = acc?.freeCents ?: 0L
+        val reserved = acc?.reservedCents ?: 0L
+        val pendingPayment = s.paymentRequests.any {
+            it.minorId == memberId && it.status in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY)
+        }
+        val pendingTransfer = s.transfers.any {
+            (it.fromId == memberId || it.toId == memberId) && it.status == "REQUESTED"
+        }
+        val activeJob = s.jobs.any { j ->
+            j.active && !j.cancelled && (j.assigneeId == memberId ||
+                j.instances.any { it.minorId == memberId && it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED) })
+        }
+        val openFine = s.fines.any {
+            it.minorId == memberId && it.status in listOf(FineStatus.PENDING, FineStatus.APPEAL_PENDING, FineStatus.ACCEPTED, FineStatus.DECIDED)
+        }
+        if (reserved > 0 || pendingPayment || pendingTransfer || activeJob || openFine) return fail(s, "member_has_pending")
+
+        var ns = s.copy(
+            members = s.members.filter { it.deviceId != memberId },
+            accounts = s.accounts - memberId,
+            maintenanceAdjustments = s.maintenanceAdjustments - memberId
+        )
+        if (moneyAction == "budget" && free > 0) {
+            ns = ns.copy(budgetAvailableCents = ns.budgetAvailableCents + free)
+        }
+        val moneyText = when {
+            free <= 0 -> "sin saldo"
+            moneyAction == "budget" -> "retribuido al presupuesto ${money(free, s.currency)}"
+            else -> "eliminado ${money(free, s.currency)}"
+        }
+        ns = addLedger(ns, e, "Miembro eliminado: ${target.name} (${target.role}) · dinero $moneyText", free, refId = memberId)
+        return ok(ns)
+    }
+
     // ---- government rules ------------------------------------------------
     private fun setRules(s: CountryState, e: EventInput): ReduceOutcome {
         if (!isGov(s, e)) return fail(s, "forbidden")
@@ -540,7 +639,7 @@ object Reducer {
             ns,
             e,
             (if (renewing) "Plan de presupuesto actualizado para $month" else "Presupuesto aprobado para $month") +
-                " (disponible ${s.budgetAvailableCents}, comprometido ${s.budgetCommittedCents}, proyectado $projected)",
+                " (disponible ${money(s.budgetAvailableCents, s.currency)}, comprometido ${money(s.budgetCommittedCents, s.currency)}, proyectado ${money(projected, s.currency)})",
             refId = month
         )
         return ok(ns)
@@ -580,7 +679,7 @@ object Reducer {
             budgetCommittedCents = s.budgetCommittedCents + commit
         )
         if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Trabajo publicado: $title (comprometido $commit)", commit, refId = id)
+        ns = addLedger(ns, e, "Trabajo publicado: $title (comprometido ${money(commit, s.currency)})", commit, refId = id)
         return ok(ns)
     }
 
@@ -724,7 +823,7 @@ object Reducer {
             )
         }
         if (!coverageOk(ns, effectiveRatePpm(s, e.createdAt))) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Nómina pagada: ${job.title} (bruto $gross, impuesto $tax, manutención $maint, libre $free)", free, refId = instId)
+        ns = addLedger(ns, e, "Nómina pagada: ${job.title} (bruto ${money(gross, s.currency)}, impuesto ${money(tax, s.currency)}, manutención ${money(maint, s.currency)}, libre ${money(free, s.currency)})", free, refId = instId)
         return ok(ns)
     }
 
@@ -746,7 +845,7 @@ object Reducer {
         var ns = s.copy(fines = s.fines + fine)
         val month = monthKey(e.createdAt, s.timezone)
         ns = updateMinorStats(ns, month, minorId) { it.copy(finesCreated = it.finesCreated + 1) }
-        ns = addLedger(ns, e, "Multa creada para $minorId: $title ($amount)", amount, refId = id)
+        ns = addLedger(ns, e, "Multa creada para ${s.members.firstOrNull { it.deviceId == minorId }?.name ?: minorId}: $title (${money(amount, s.currency)})", amount, refId = id)
         return ok(ns)
     }
 
@@ -767,7 +866,7 @@ object Reducer {
             budgetAvailableCents = s.budgetAvailableCents + pay
         )
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
-        ns = addLedger(ns, e, "Multa aceptada: ${fine.title} (pagado $pay, deuda $debt)", pay, refId = fineId)
+        ns = addLedger(ns, e, "Multa aceptada: ${fine.title} (pagado ${money(pay, s.currency)}, deuda ${money(debt, s.currency)})", pay, refId = fineId)
         return ok(ns)
     }
 
@@ -784,7 +883,7 @@ object Reducer {
             budgetAvailableCents = s.budgetAvailableCents + cost
         )
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - cost))
-        ns = addLedger(ns, e, "Apelación abierta: ${fine.title} (costo $cost)", cost, refId = fineId)
+        ns = addLedger(ns, e, "Apelación abierta: ${fine.title} (costo ${money(cost, s.currency)})", cost, refId = fineId)
         return ok(ns)
     }
 
@@ -811,7 +910,7 @@ object Reducer {
             budgetAvailableCents = s.budgetAvailableCents + pay
         )
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
-        ns = addLedger(ns, e, "Apelación resuelta ($outcome): ${fine.title} (cobro $pay, deuda $debt)", pay, refId = fineId)
+        ns = addLedger(ns, e, "Apelación resuelta ($outcome): ${fine.title} (cobro ${money(pay, s.currency)}, deuda ${money(debt, s.currency)})", pay, refId = fineId)
         return ok(ns)
     }
 
@@ -843,7 +942,7 @@ object Reducer {
             }
         }
         var ns = s.copy(fines = s.fines.map { if (it.id == fineId) nf else it })
-        ns = addLedger(ns, e, "Indulto ${if (full) "total" else "parcial"}: ${fine.title} ${if (reason.isNotBlank()) "($reason)" else ""}", refId = fineId)
+        ns = addLedger(ns, e, (if (full) "Indulto total" else "Reducción del indulto") + ": ${fine.title} ${if (reason.isNotBlank()) "($reason)" else ""}", refId = fineId)
         return ok(ns)
     }
 
@@ -868,11 +967,37 @@ object Reducer {
             budgetAvailableCents = s.budgetAvailableCents + pay
         )
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - pay))
-        ns = addLedger(ns, e, "Pago voluntario de multa: ${fine.title} ($pay)", pay, refId = fineId)
+        ns = addLedger(ns, e, "Pago voluntario de multa: ${fine.title} (${money(pay, s.currency)})", pay, refId = fineId)
         return ok(ns)
     }
 
     // ---- payment requests ------------------------------------------------
+
+    /** Validates dynamic method form values; shared with the UI before proposing. */
+    fun paymentFieldsError(method: PaymentMethod, fields: Map<String, String>): String? {
+        val defs = method.formFields()
+        val cleaned = fields.mapValues { it.value.trim() }.filterValues { it.isNotBlank() }
+        for (f in defs) {
+            val v = cleaned[f.key].orEmpty()
+            val max = if (f.type == PaymentFieldType.PHOTO) 40_000 else 500
+            if (v.length > max) return "invalid_field_value"
+            if (f.required && v.isBlank()) return "missing_payment_field"
+        }
+        val hasPixCode = defs.any { it.key == "pix_code" }
+        val hasPixQr = defs.any { it.key == "pix_qr" }
+        if (hasPixCode && hasPixQr && cleaned["pix_code"].isNullOrBlank() && cleaned["pix_qr"].isNullOrBlank()) {
+            return "missing_pix_data"
+        }
+        if (defs.isNotEmpty() && method.requiresAnyValue() && cleaned.isEmpty()) return "missing_payment_field"
+        return null
+    }
+
+    private fun stripPaymentPhotos(req: PaymentRequest): PaymentRequest {
+        val photoKeys = req.fieldDefs.filter { it.type == PaymentFieldType.PHOTO }.map { it.key }.toSet()
+        if (photoKeys.isEmpty() || req.fields.keys.none { it in photoKeys }) return req
+        return req.copy(fields = req.fields.filterKeys { it !in photoKeys })
+    }
+
     private fun requestPayment(s: CountryState, e: EventInput): ReduceOutcome {
         if (activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
         val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
@@ -881,18 +1006,30 @@ object Reducer {
         if (amount <= 0) return fail(s, "invalid_amount")
         val method = e.payload.reqStr("method") ?: return fail(s, "missing_method")
         val concept = e.payload.reqStr("concept") ?: return fail(s, "missing_concept")
-        if (s.paymentMethods.isNotEmpty() && s.paymentMethods.none { it.name == method && it.active }) return fail(s, "inactive_method")
+        val methodDef = s.paymentMethods.firstOrNull { it.name == method }
+        if (s.paymentMethods.isNotEmpty() && (methodDef == null || !methodDef.active)) return fail(s, "inactive_method")
         if (hasBlockingFine(s, e.authorDeviceId)) return fail(s, "blocking_fine")
         val acc = account(s, e.authorDeviceId)
         if (acc.freeCents < amount) return fail(s, "insufficient_free")
+        val effectiveMethod = methodDef ?: PaymentMethod(method)
+        val fieldDefs = effectiveMethod.formFields()
+        val incoming = e.payload["fields"] as? JsonObject
+        val values = mutableMapOf<String, String>()
+        for (f in fieldDefs) {
+            val v = (incoming?.get(f.key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            if (v.isNotBlank()) values[f.key] = v
+        }
+        val fieldErr = paymentFieldsError(effectiveMethod, values)
+        if (fieldErr != null) return fail(s, fieldErr)
         val req = PaymentRequest(
             id = id, minorId = e.authorDeviceId, amountCents = amount, method = method,
-            concept = concept, details = e.payload.str("details"), status = PaymentStatus.REQUESTED,
+            concept = concept, details = e.payload.str("details"),
+            fields = values, fieldDefs = fieldDefs, status = PaymentStatus.REQUESTED,
             createdAt = e.createdAt
         )
         var ns = s.copy(paymentRequests = s.paymentRequests + req)
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - amount, reservedCents = acc.reservedCents + amount))
-        ns = addLedger(ns, e, "Solicitud de pago creada: $concept ($amount reservado)", amount, refId = id)
+        ns = addLedger(ns, e, "Solicitud de pago creada: $concept (${money(amount, s.currency)} reservado)", amount, refId = id)
         return ok(ns)
     }
 
@@ -900,9 +1037,10 @@ object Reducer {
         val id = e.payload.reqStr("id") ?: return fail(s, "missing_id")
         val req = s.paymentRequests.firstOrNull { it.id == id } ?: return fail(s, "request_not_found")
         if (req.minorId != e.authorDeviceId || activeMinor(s, e.authorDeviceId) == null) return fail(s, "forbidden")
-        if (req.status !in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY)) return fail(s, "invalid_status")
+        // Once Government approves the payment the minor can only follow its result; no cancel.
+        if (req.status != PaymentStatus.REQUESTED) return fail(s, "invalid_status")
         val acc = account(s, req.minorId)
-        val nr = req.copy(status = PaymentStatus.CANCELLED)
+        val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.CANCELLED))
         var ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
         ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
         ns = addLedger(ns, e, "Solicitud de pago cancelada: ${req.concept}", req.amountCents, refId = id)
@@ -922,11 +1060,11 @@ object Reducer {
             ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
             ns = addLedger(ns, e, "Solicitud aprobada por Gobierno: ${req.concept}", req.amountCents, refId = id)
         } else {
-            val nr = req.copy(status = PaymentStatus.REJECTED, govBy = e.authorDeviceId, govReason = reason)
+            val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.REJECTED, govBy = e.authorDeviceId, govReason = reason))
             val acc = account(s, req.minorId)
             ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
             ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
-            ns = addLedger(ns, e, "Solicitud rechazada por Gobierno: ${req.concept} $reason", req.amountCents, refId = id)
+            ns = addLedger(ns, e, "Solicitud rechazada por Gobierno: ${req.concept} (${money(req.amountCents, s.currency)}) $reason", req.amountCents, refId = id)
         }
         return ok(ns)
     }
@@ -944,12 +1082,53 @@ object Reducer {
             ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
             ns = addLedger(ns, e, "Solicitud validada por Banco: ${req.concept}", req.amountCents, refId = id)
         } else {
-            val nr = req.copy(status = PaymentStatus.REJECTED, bankBy = e.authorDeviceId, bankReason = reason)
+            val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.REJECTED, bankBy = e.authorDeviceId, bankReason = reason))
             val acc = account(s, req.minorId)
             ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
             ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
-            ns = addLedger(ns, e, "Solicitud bloqueada por Banco: ${req.concept} $reason", req.amountCents, refId = id)
+            ns = addLedger(ns, e, "Solicitud bloqueada por Banco: ${req.concept} (${money(req.amountCents, s.currency)}) $reason", req.amountCents, refId = id)
         }
+        return ok(ns)
+    }
+
+    private fun savePaymentMethod(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val name = e.payload.reqStr("name")?.trim() ?: return fail(s, "missing_name")
+        if (name.length > 40) return fail(s, "invalid_name")
+        val active = e.payload.bool("active") ?: true
+        val requireAny = e.payload.bool("requireAnyField") ?: false
+        val arr = e.payload["fields"] as? JsonArray ?: return fail(s, "missing_payment_fields")
+        if (arr.isEmpty() || arr.size > 10) return fail(s, "missing_payment_fields")
+        val fields = mutableListOf<PaymentField>()
+        val keys = mutableSetOf<String>()
+        var photoCount = 0
+        for (el in arr) {
+            val obj = el as? JsonObject ?: return fail(s, "invalid_payment_field")
+            val key = (obj["key"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val label = (obj["label"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val type = (obj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val required = (obj["required"] as? JsonPrimitive)?.booleanOrNull ?: false
+            if (!Regex("[a-z0-9_]{1,32}").matches(key) || label.isBlank() || label.length > 60) return fail(s, "invalid_payment_field")
+            if (type !in PaymentFieldType.ALL) return fail(s, "invalid_payment_field")
+            if (!keys.add(key)) return fail(s, "duplicate_payment_field")
+            if (type == PaymentFieldType.PHOTO) photoCount++
+            if (photoCount > 1) return fail(s, "too_many_photo_fields")
+            fields += PaymentField(key = key, label = label, type = type, required = required)
+        }
+        val existing = s.paymentMethods.firstOrNull { it.name.equals(name, ignoreCase = true) }
+        val saved = PaymentMethod(name = existing?.name ?: name, active = active, fields = fields, requireAnyField = requireAny)
+        val list = if (existing == null) s.paymentMethods + saved
+        else s.paymentMethods.map { if (it.name == existing.name) saved else it }
+        var ns = s.copy(paymentMethods = list)
+        ns = addLedger(ns, e, "Método de pago guardado: ${saved.name} (${fields.size} campo(s))")
+        return ok(ns)
+    }
+
+    private fun deletePaymentMethod(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isBank(s, e)) return fail(s, "forbidden")
+        val name = e.payload.reqStr("name")?.trim() ?: return fail(s, "missing_name")
+        val existing = s.paymentMethods.firstOrNull { it.name == name } ?: return fail(s, "method_not_found")
+        val ns = addLedger(s.copy(paymentMethods = s.paymentMethods.filter { it.name != existing.name }), e, "Método de pago eliminado: ${existing.name}")
         return ok(ns)
     }
 
@@ -964,7 +1143,7 @@ object Reducer {
         val reference = e.payload.str("reference")
         val acc = account(s, req.minorId)
         if (outcome == "FAILED") {
-            val nr = req.copy(status = PaymentStatus.FAILED, settledBy = e.authorDeviceId, reference = reference)
+            val nr = stripPaymentPhotos(req.copy(status = PaymentStatus.FAILED, settledBy = e.authorDeviceId, reference = reference))
             var ns = s.copy(paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it })
             ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents), freeCents = acc.freeCents + req.amountCents))
             ns = addLedger(ns, e, "Pago fallido: ${req.concept}", req.amountCents, refId = id)
@@ -973,17 +1152,17 @@ object Reducer {
         val rate = effectiveRatePpm(s, e.createdAt)
         val real = mulDivHalfUp(req.amountCents, PPM, rate)
         if (real > s.cajaCents) return fail(s, "insufficient_cash")
-        val nr = req.copy(
+        val nr = stripPaymentPhotos(req.copy(
             status = PaymentStatus.PAID, settledBy = e.authorDeviceId, reference = reference,
             rateUsedPpm = rate, realAmountCents = real
-        )
+        ))
         var ns = s.copy(
             paymentRequests = s.paymentRequests.map { if (it.id == id) nr else it },
             cajaCents = s.cajaCents - real
         )
         ns = withAccount(ns, acc.copy(reservedCents = max(0, acc.reservedCents - req.amountCents)))
         if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Pago externo registrado: ${req.concept} (${req.amountCents} = $real real, tasa $rate)", real, "REAL:${s.currency}", refId = id)
+        ns = addLedger(ns, e, "Pago externo registrado: ${req.concept} (${money(req.amountCents, s.currency)} = ${money(real, "real")}, tasa $rate)", real, "REAL:${s.currency}", refId = id)
         return ok(ns)
     }
 
@@ -1003,7 +1182,7 @@ object Reducer {
         val tr = Transfer(id = id, fromId = e.authorDeviceId, toId = toId, amountCents = amount, status = "REQUESTED", createdAt = e.createdAt)
         var ns = s.copy(transfers = s.transfers + tr)
         ns = withAccount(ns, acc.copy(freeCents = acc.freeCents - amount, reservedCents = acc.reservedCents + amount))
-        ns = addLedger(ns, e, "Transferencia solicitada: $amount a $toId", amount, refId = id)
+        ns = addLedger(ns, e, "Transferencia solicitada: ${money(amount, s.currency)} a ${s.members.firstOrNull { it.deviceId == toId }?.name ?: toId}", amount, refId = id)
         return ok(ns)
     }
 
@@ -1030,7 +1209,7 @@ object Reducer {
         ns = withAccount(ns, fromAcc.copy(reservedCents = fromAcc.reservedCents - tr.amountCents))
         val (credited, applied) = creditFreeWithDebtRule(ns, tr.toId, tr.amountCents)
         ns = credited
-        ns = addLedger(ns, e, "Transferencia completada: ${tr.amountCents} de ${tr.fromId} a ${tr.toId} (deuda cobrada $applied)", tr.amountCents, refId = id)
+        ns = addLedger(ns, e, "Transferencia completada: ${money(tr.amountCents, s.currency)} de ${s.members.firstOrNull { it.deviceId == tr.fromId }?.name ?: tr.fromId} a ${s.members.firstOrNull { it.deviceId == tr.toId }?.name ?: tr.toId} (deuda cobrada ${money(applied, s.currency)})", tr.amountCents, refId = id)
         return ok(ns)
     }
 
@@ -1159,8 +1338,8 @@ object Reducer {
         )
         ns = addLedger(
             ns, e,
-            "Cierre mensual $month (arrastre a presupuesto disponible ${ns.budgetAvailableCents}, comprometido ${ns.budgetCommittedCents}, caja ${ns.cajaCents})" +
-                if (totalRet > 0) " (retribución $totalRet)" else "",
+            "Cierre mensual $month (arrastre a presupuesto disponible ${money(ns.budgetAvailableCents, s.currency)}, comprometido ${money(ns.budgetCommittedCents, s.currency)}, caja ${money(ns.cajaCents, s.currency)})" +
+                if (totalRet > 0) " (retribución ${money(totalRet, s.currency)})" else "",
             totalRet, refId = month
         )
         return ok(ns)
@@ -1222,7 +1401,7 @@ object Reducer {
         )
         ns = withAccount(ns, acc.copy(freeCents = 0, reservedCents = 0))
         if (!coverageOk(ns, rate)) return fail(s, "coverage_below_100")
-        ns = addLedger(ns, e, "Mayoría de edad: $minorId (deudas cobradas $applied, saldo pagado $real real, deuda restante perdonada)", real, "REAL:${s.currency}", refId = minorId)
+        ns = addLedger(ns, e, "Mayoría de edad: ${s.members.firstOrNull { it.deviceId == minorId }?.name ?: minorId} (deudas cobradas ${money(applied, s.currency)}, saldo pagado ${money(real, "real")}, deuda restante perdonada)", real, "REAL:${s.currency}", refId = minorId)
         return ok(ns)
     }
 }

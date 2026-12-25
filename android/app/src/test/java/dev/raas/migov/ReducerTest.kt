@@ -59,7 +59,7 @@ class ReducerTest {
         ratePpm = ratePpm,
         taxBps = taxBps,
         maintenanceBps = maintBps,
-        paymentMethods = listOf(PaymentMethod("Pix")),
+        paymentMethods = defaultPaymentMethods(),
         goodCitizenEnabled = false
     )
 
@@ -484,7 +484,7 @@ class ReducerTest {
 
     @Test fun paymentRequestLifecycleAndSettlement() {
         var st = base(free1 = 20_000)
-        st = apply(st, ev("pr", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "Libro", "details" to "x")))
+        st = apply(st, ev("pr", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "Libro", "details" to "", "fields" to jsonObj("pix_code" to "123"), "fields" to jsonObj("pix_code" to "123"))))
         assertEquals(15_000L, st.accounts[m1]!!.freeCents)
         assertEquals(5000L, st.accounts[m1]!!.reservedCents)
         assertEquals(PaymentStatus.REQUESTED, st.paymentRequests.first().status)
@@ -497,13 +497,13 @@ class ReducerTest {
         assertEquals(PaymentStatus.CANCELLED, canceled.paymentRequests.first().status)
         // Government reject releases reservation.
         st = canceled
-        st = apply(st, ev("pr2", "payment.request", m1, jsonObj("id" to "p2", "amountCents" to 4000L, "method" to "Pix", "concept" to "x", "details" to "")))
+        st = apply(st, ev("pr2", "payment.request", m1, jsonObj("id" to "p2", "amountCents" to 4000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
         fail(st, ev("bank-early", "payment.bank", bankId, jsonObj("id" to "p2", "approve" to true, "reason" to "")), "invalid_status")
         st = apply(st, ev("gov-rej", "payment.gov", govId, jsonObj("id" to "p2", "approve" to false, "reason" to "no")))
         assertEquals(PaymentStatus.REJECTED, st.paymentRequests.first { it.id == "p2" }.status)
         assertEquals(20_000L, st.accounts[m1]!!.freeCents)
         // Full happy path: request -> gov approve -> bank approve -> settle PAID.
-        st = apply(st, ev("pr3", "payment.request", m1, jsonObj("id" to "p3", "amountCents" to 5000L, "method" to "Pix", "concept" to "Curso", "details" to "")))
+        st = apply(st, ev("pr3", "payment.request", m1, jsonObj("id" to "p3", "amountCents" to 5000L, "method" to "Pix", "concept" to "Curso", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
         st = apply(st, ev("gov-ok", "payment.gov", govId, jsonObj("id" to "p3", "approve" to true, "reason" to "ok")))
         assertEquals(PaymentStatus.GOV_APPROVED, st.paymentRequests.first { it.id == "p3" }.status)
         st = apply(st, ev("bank-ok", "payment.bank", bankId, jsonObj("id" to "p3", "approve" to true, "reason" to "ok")))
@@ -523,7 +523,7 @@ class ReducerTest {
 
     @Test fun paymentFailedSettlementReleasesReservationAndBlockingFineBlocksSettle() {
         var st = base(free1 = 20_000)
-        st = apply(st, ev("r", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "x", "details" to "")))
+        st = apply(st, ev("r", "payment.request", m1, jsonObj("id" to "p1", "amountCents" to 5000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
         st = apply(st, ev("g", "payment.gov", govId, jsonObj("id" to "p1", "approve" to true, "reason" to "")))
         st = apply(st, ev("b", "payment.bank", bankId, jsonObj("id" to "p1", "approve" to true, "reason" to "")))
         // A new blocking fine prevents settlement.
@@ -792,7 +792,7 @@ class ReducerTest {
 
     @Test fun hardEventRolePolicyMatrix() {
         val govEvents = listOf(
-            "member.role.set", "member.update", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
+            "member.role.set", "member.update", "member.delete", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
             "retribution.set", "budget.approve", "job.publish", "job.confirm", "job.reject", "job.cancel",
             "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov"
         )
@@ -913,7 +913,7 @@ class ReducerTest {
         st = publishJob(st, id = "job-rec", baseCents = 1000, at = t0 + 1)
         st = apply(st, ev("acc-rec", "job.accept", m1, jsonObj("jobId" to "job-rec"), t0 + 10))
         // Requests must be created before the blocking fine exists.
-        st = apply(st, ev("pay-rec", "payment.request", m1, jsonObj("id" to "p-rec", "amountCents" to 1000L, "method" to "Pix", "concept" to "C", "details" to ""), t0 + 20))
+        st = apply(st, ev("pay-rec", "payment.request", m1, jsonObj("id" to "p-rec", "amountCents" to 1000L, "method" to "Pix", "concept" to "C", "details" to "", "fields" to jsonObj("pix_code" to "123")), t0 + 20))
         st = apply(st, ev("tr-rec", "transfer.request", m1, jsonObj("id" to "t-rec", "toId" to m2, "amountCents" to 500L), t0 + 30))
         st = apply(st, ev("fine-rec", "fine.create", govId, jsonObj("id" to "f-rec", "minorId" to m1, "title" to "T", "amountCents" to 1000L, "reason" to "R"), t0 + 40))
         st = apply(st, ev("in-rec", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 1000L, "reason" to "x"), t0 + 50))
@@ -1026,6 +1026,127 @@ class ReducerTest {
         val otherPub = Crypto.b64(Crypto.ed25519PublicFromSeed(Crypto.randomBytes(32)))
         val wrongKey = signed.copy(inviterSigPubKey = otherPub, inviterDeviceId = Crypto.deviceIdFromSigPub(otherPub))
         assertFalse(verifyRecoveryGrant(signRecoveryGrant(wrongKey, seed)))
+    }
+
+    @Test fun minorOwnAvatarAndPrivacyHelpers() {
+        var st = base(free1 = 5000, caja = 300_000, budget = 100_000)
+        st = apply(st, ev("av-1", "member.avatar", m1, jsonObj("avatar" to "FOTO-M1")))
+        assertEquals("FOTO-M1", st.members.first { it.deviceId == m1 }.avatar)
+        assertEquals("member.avatar", st.ledger.last().type)
+        fail(st, ev("av-obs", "member.avatar", obsId, jsonObj("avatar" to "x")), "forbidden")
+        fail(st, ev("av-big", "member.avatar", m1, jsonObj("avatar" to "x".repeat(20001))), "invalid_member_fields")
+        assertTrue(Roles.canCreateEvent(Roles.MINOR, "member.avatar"))
+        assertFalse(Roles.canCreateEvent(Roles.OBSERVER, "member.avatar"))
+
+        // Minor movement helper: only own actions, fines, jobs, payments and transfers; no country cash/rules.
+        var mv = base(free1 = 5000)
+        mv = apply(mv, ev("cash-global", "cash.move", bankId, jsonObj("direction" to "IN", "amountCents" to 10_000L, "reason" to "x")))
+        mv = apply(mv, ev("rule-global", "rules.set", govId, jsonObj("taxBps" to 1000L, "maintenanceBps" to 0L)))
+        mv = apply(mv, ev("fine-m1", "fine.create", govId, jsonObj("id" to "f1", "minorId" to m1, "title" to "M1", "amountCents" to 100L, "reason" to "x")))
+        mv = apply(mv, ev("fine-m2", "fine.create", govId, jsonObj("id" to "f2", "minorId" to m2, "title" to "M2", "amountCents" to 100L, "reason" to "x")))
+        mv = apply(mv, ev("m1-act", "fine.accept", m1, jsonObj("fineId" to "f1")))
+        val m1Mov = Reducer.minorMovements(mv, m1)
+        assertTrue(m1Mov.any { it.type == "fine.create" && it.refId == "f1" })
+        assertTrue(m1Mov.any { it.type == "fine.accept" && it.actorId == m1 })
+        assertTrue(m1Mov.none { it.refId == "f2" })
+        assertTrue(m1Mov.none { it.type == "cash.move" || it.type == "rules.set" })
+
+        // Bank auto-payroll helper: confirmed instances are pending until payroll is issued.
+        var jobSt = base(approvedMonth = "2026-02")
+        jobSt = publishJob(jobSt, id = "job-auto", baseCents = 1000, at = t0 + 1)
+        jobSt = acceptedCompleted(jobSt, jobId = "job-auto", acceptId = "acc-auto", at = t0 + 10)
+        jobSt = apply(jobSt, ev("conf-auto", "job.confirm", govId, jsonObj("jobId" to "job-auto", "instanceId" to "acc-auto", "percent" to 100, "reason" to ""), t0 + 20))
+        assertEquals(listOf("job-auto" to "acc-auto"), Reducer.pendingPayroll(jobSt))
+        jobSt = apply(jobSt, ev("pay-auto", "payroll.issue", bankId, jsonObj("jobId" to "job-auto", "instanceId" to "acc-auto"), t0 + 30))
+        assertTrue(Reducer.pendingPayroll(jobSt).isEmpty())
+        assertTrue(jobSt.accounts[m1]!!.freeCents > 0)
+    }
+
+    @Test fun paymentMethodFormsPixPhotoTemporaryAndNoCancelAfterApproval() {
+        var st = base(free1 = 20_000)
+        // Bank configures a method with a required text field and one photo field.
+        st = apply(st, ev("m-save", "payment.method.save", bankId, jsonObj(
+            "name" to "Pix",
+            "active" to true,
+            "requireAnyField" to true,
+            "fields" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("key", kotlinx.serialization.json.JsonPrimitive("pix_code")); put("label", kotlinx.serialization.json.JsonPrimitive("Código Pix")); put("type", kotlinx.serialization.json.JsonPrimitive("text")); put("required", kotlinx.serialization.json.JsonPrimitive(false))
+                })
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("key", kotlinx.serialization.json.JsonPrimitive("pix_qr")); put("label", kotlinx.serialization.json.JsonPrimitive("Foto QR")); put("type", kotlinx.serialization.json.JsonPrimitive("photo")); put("required", kotlinx.serialization.json.JsonPrimitive(false))
+                })
+            }
+        )))
+        fail(st, ev("m-gov", "payment.method.save", govId, jsonObj("name" to "X", "fields" to kotlinx.serialization.json.buildJsonArray { })), "forbidden")
+        val pix = st.paymentMethods.first { it.name == "Pix" }
+        assertEquals(listOf("pix_code", "pix_qr"), pix.fields.map { it.key })
+
+        // Pix without code nor QR photo is rejected.
+        fail(st, ev("p-none", "payment.request", m1, jsonObj("id" to "p-none", "amountCents" to 1000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_holder" to "Ana"))), "missing_pix_data")
+        // Pix with QR photo is accepted and photo is visible in the immutable request snapshot.
+        val photo = "QUJD"
+        st = apply(st, ev("p-photo", "payment.request", m1, jsonObj("id" to "p-photo", "amountCents" to 1000L, "method" to "Pix", "concept" to "Libro", "details" to "", "fields" to jsonObj("pix_qr" to photo))))
+        val req = st.paymentRequests.first { it.id == "p-photo" }
+        assertEquals(photo, req.fields["pix_qr"])
+        assertEquals(2, req.fieldDefs.size)
+        // Government approves -> minor can no longer cancel.
+        st = apply(st, ev("p-gov", "payment.gov", govId, jsonObj("id" to "p-photo", "approve" to true, "reason" to "")))
+        fail(st, ev("p-cancel", "payment.cancel", m1, jsonObj("id" to "p-photo")), "invalid_status")
+        st = apply(st, ev("p-bank", "payment.bank", bankId, jsonObj("id" to "p-photo", "approve" to true, "reason" to "")))
+        // Bank settles: photo is stripped (temporary), reference is kept, amount is paid.
+        st = apply(st, ev("p-settle", "payment.settle", bankId, jsonObj("id" to "p-photo", "outcome" to "PAID", "reference" to "R1")))
+        val paid = st.paymentRequests.first { it.id == "p-photo" }
+        assertEquals(PaymentStatus.PAID, paid.status)
+        assertTrue(paid.fields["pix_qr"] == null)
+        assertEquals("Libro", paid.codeOrConcept())
+        // Rejected request also strips photo and returns reserved money.
+        st = apply(st, ev("p-rej-req", "payment.request", m1, jsonObj("id" to "p-rej", "amountCents" to 2000L, "method" to "Pix", "concept" to "Cine", "details" to "", "fields" to jsonObj("pix_code" to "000201", "pix_qr" to photo))))
+        val beforeRejectFree = st.accounts[m1]!!.freeCents
+        st = apply(st, ev("p-rej", "payment.gov", govId, jsonObj("id" to "p-rej", "approve" to false, "reason" to "no")))
+        val rejected = st.paymentRequests.first { it.id == "p-rej" }
+        assertEquals(PaymentStatus.REJECTED, rejected.status)
+        assertTrue(rejected.fields["pix_qr"] == null)
+        assertEquals(beforeRejectFree + 2000L, st.accounts[m1]!!.freeCents)
+        // Minor cancel is only allowed while REQUESTED.
+        st = apply(st, ev("p-req2", "payment.request", m1, jsonObj("id" to "p-req2", "amountCents" to 1000L, "method" to "Pix", "concept" to "x", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
+        st = apply(st, ev("p-cancel2", "payment.cancel", m1, jsonObj("id" to "p-req2")))
+        assertEquals(PaymentStatus.CANCELLED, st.paymentRequests.first { it.id == "p-req2" }.status)
+    }
+
+    private fun PaymentRequest.codeOrConcept(): String = concept
+
+    @Test fun memberDeleteEraseOrReturnMoneyAndLedgerDecimalDescriptions() {
+        assertEquals("2.00 BRL", Reducer.money(200, "BRL"))
+        assertEquals("150.00 BRL", Reducer.money(15_000, "BRL"))
+        var st = base(free1 = 15_000, caja = 300_000, budget = 100_000)
+        st = apply(st, ev("pr-desc", "payment.request", m1, jsonObj("id" to "p-desc", "amountCents" to 200L, "method" to "Pix", "concept" to "Chicle", "details" to "", "fields" to jsonObj("pix_code" to "123"))))
+        assertTrue(st.ledger.last().description.contains("2.00 BRL reservado"))
+        assertFalse(st.ledger.last().description.contains("200 reservado"))
+        // Pending payment blocks deletion.
+        fail(st, ev("del-pending", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "budget")), "member_has_pending")
+        // Cancel it, then only Government can delete; cannot delete self; action required/valid.
+        st = apply(st, ev("cancel-desc", "payment.cancel", m1, jsonObj("id" to "p-desc")))
+        fail(st, ev("del-bank", "member.delete", bankId, jsonObj("memberId" to m1, "moneyAction" to "erase")), "forbidden")
+        fail(st, ev("del-self", "member.delete", govId, jsonObj("memberId" to govId, "moneyAction" to "erase")), "cannot_delete_self")
+        fail(st, ev("del-missing", "member.delete", govId, jsonObj("memberId" to m1)), "missing_money_action")
+        fail(st, ev("del-badaction", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "other")), "invalid_money_action")
+        fail(st, ev("del-notfound", "member.delete", govId, jsonObj("memberId" to "nope", "moneyAction" to "erase")), "member_not_found")
+        // Erase: balance disappears, country budget unchanged.
+        val erased = apply(st, ev("del-erase", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "erase")))
+        assertTrue(erased.members.none { it.deviceId == m1 })
+        assertFalse(erased.accounts.containsKey(m1))
+        assertEquals(100_000L, erased.budgetAvailableCents)
+        assertTrue(erased.ledger.last().description.contains("eliminado 150.00 BRL"))
+        // Return to available budget: budget increases by the member's free balance.
+        val returned = apply(st, ev("del-budget", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "budget")))
+        assertTrue(returned.members.none { it.deviceId == m1 })
+        assertFalse(returned.accounts.containsKey(m1))
+        assertEquals(115_000L, returned.budgetAvailableCents)
+        assertTrue(returned.ledger.last().description.contains("retribuido al presupuesto 150.00 BRL"))
+        // Member with open fine cannot be deleted.
+        val withFine = apply(st, ev("fine-open", "fine.create", govId, jsonObj("id" to "fo", "minorId" to m1, "title" to "T", "amountCents" to 100L, "reason" to "R")))
+        fail(withFine, ev("del-fine", "member.delete", govId, jsonObj("memberId" to m1, "moneyAction" to "erase")), "member_has_pending")
     }
 
     // ---------- budget plan, cash tracker, month close order ----------

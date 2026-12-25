@@ -20,7 +20,10 @@ import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,6 +35,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Locale
 
 private fun bankGuide(lang: String): List<String> = listOf(
@@ -73,7 +80,8 @@ private enum class BankSection(val id: String, val icon: ImageVector) {
     BUDGET("budget", Icons.Default.AccountBalanceWallet),
     PAYMENTS("payments", Icons.Default.Payments),
     CLOSE("close", Icons.Default.Event),
-    SETTLE("settle", Icons.Default.People)
+    SETTLE("settle", Icons.Default.People),
+    METHODS("methods", Icons.Default.AccountBalanceWallet)
 }
 
 @Composable
@@ -183,6 +191,18 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
             if (role == Roles.BANK) {
                 item {
                     ActionRow(
+                        icon = BankSection.METHODS.icon,
+                        title = t(lang, "Métodos de pago", "Métodos de pagamento"),
+                        subtitle = t(
+                            lang,
+                            "${st.paymentMethods.count { it.active }} activo(s) de ${st.paymentMethods.size} · formularios que llena el menor",
+                            "${st.paymentMethods.count { it.active }} ativo(s) de ${st.paymentMethods.size} · formulários que o menor preenche"
+                        ),
+                        onClick = { sectionId = BankSection.METHODS.id }
+                    )
+                }
+                item {
+                    ActionRow(
                         icon = BankSection.SETTLE.icon,
                         title = t(lang, "Liquidación de cuentas", "Liquidação de contas"),
                         subtitle = if (minorsCount == 0) t(lang, "Sin menores activos", "Sem menores ativos") else t(lang, "$minorsCount menor(es) · cobrar deuda y pagar sobrante", "$minorsCount menor(es) · cobrar dívida e pagar sobra"),
@@ -201,6 +221,7 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
             BankSection.PAYMENTS -> BankPaymentsScreen(ui, repo, lang, onBack)
             BankSection.CLOSE -> BankCloseScreen(ui, repo, lang, onBack)
             BankSection.SETTLE -> BankSettleScreen(ui, repo, lang, role, onBack)
+            BankSection.METHODS -> BankMethodsScreen(ui, repo, lang, onBack)
         }
     }
 
@@ -586,6 +607,8 @@ private fun BankPaymentsScreen(ui: UiState, repo: Repository, lang: String, onBa
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(6.dp))
+                PaymentFieldsView(req, Roles.BANK, lang)
+                Spacer(Modifier.height(6.dp))
                 if (req.status == PaymentStatus.GOV_APPROVED) {
                     PrimaryButton(
                         text = t(lang, "Validar", "Validar"),
@@ -906,5 +929,273 @@ private fun BankSettleScreen(ui: UiState, repo: Repository, lang: String, role: 
                 )
             }
         )
+    }
+}
+
+
+private fun paymentFieldTypeLabel(lang: String, type: String): String = when (type) {
+    PaymentFieldType.PHOTO -> t(lang, "Foto", "Foto")
+    PaymentFieldType.NUMBER -> t(lang, "Número", "Número")
+    PaymentFieldType.MULTILINE -> t(lang, "Texto largo", "Texto longo")
+    else -> t(lang, "Texto", "Texto")
+}
+
+private fun methodPayload(m: PaymentMethod): JsonObject = buildJsonObject {
+    put("name", m.name.trim())
+    put("active", m.active)
+    put("requireAnyField", m.requireAnyField)
+    put("fields", buildJsonArray {
+        m.fields.forEach { f ->
+            add(buildJsonObject {
+                put("key", f.key)
+                put("label", f.label.trim())
+                put("type", f.type)
+                put("required", f.required)
+            })
+        }
+    })
+}
+
+@Composable
+private fun BankMethodsScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
+    val st = ui.state ?: return
+    var editorOpen by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(PaymentMethod("", true, emptyList(), true)) }
+    var localError by remember { mutableStateOf<String?>(null) }
+    BackHandler(enabled = editorOpen) { editorOpen = false; localError = null }
+
+    if (!editorOpen) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            item {
+                SubScreenHeader(
+                    BankSection.METHODS.icon,
+                    t(lang, "Métodos de pago", "Métodos de pagamento"),
+                    lang,
+                    onBack = onBack,
+                    subtitle = t(lang, "Formularios que el menor llena al pedir un pago.", "Formulários que o menor preenche ao pedir um pagamento.")
+                )
+            }
+            item {
+                NoticeTip(
+                    t(
+                        lang,
+                        "El Banco define aquí cada método (Pix, transferencia, efectivo…) y los campos de su formulario. El menor solo ve los métodos activos. La foto que adjunte el menor es temporal y solo la ve el Banco al pagar; se borra al resolver el pago.",
+                        "O Banco define aqui cada método (Pix, transferência, dinheiro…) e os campos do seu formulário. O menor só vê os métodos ativos. A foto anexada pelo menor é temporária e só o Banco vê ao pagar; é apagada ao resolver o pagamento."
+                    )
+                )
+            }
+            item {
+                PrimaryButton(
+                    text = t(lang, "Nuevo método de pago", "Novo método de pagamento"),
+                    onClick = {
+                        editing = PaymentMethod("", true, listOf(PaymentField("field_1", "", PaymentFieldType.TEXT, false)), true)
+                        localError = null
+                        editorOpen = true
+                    }
+                )
+            }
+            if (st.paymentMethods.isEmpty()) {
+                item { EmptyState(lang, "No hay métodos de pago configurados.", "Não há métodos de pagamento configurados.") }
+            }
+            items(st.paymentMethods, key = { it.name }) { method ->
+                val fields = method.formFields()
+                SectionCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(method.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        StatusPill(
+                            if (method.active) t(lang, "Activo", "Ativo") else t(lang, "Inactivo", "Inativo"),
+                            if (method.active) Tone.SUCCESS else Tone.NEUTRAL
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        fields.joinToString(" · ") { "${it.label}${if (it.required) "*" else ""} (${paymentFieldTypeLabel(lang, it.type)})" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (method.requiresAnyValue() || fields.any { it.key == "pix_code" } && fields.any { it.key == "pix_qr" }) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            t(lang, "Validación: el menor debe llenar al menos un dato" + if (fields.any { it.key == "pix_code" } && fields.any { it.key == "pix_qr" }) " (Pix: código o foto)." else ".", "Validação: o menor deve preencher ao menos um dado" + if (fields.any { it.key == "pix_code" } && fields.any { it.key == "pix_qr" }) " (Pix: código ou foto)." else "."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                editing = method.copy(fields = method.formFields())
+                                localError = null
+                                editorOpen = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(t(lang, "Editar", "Editar")) }
+                        OutlinedButton(
+                            onClick = {
+                                val toggled = method.copy(active = !method.active, fields = method.formFields())
+                                repo.proposeChange(
+                                    type = "payment.method.save",
+                                    payload = methodPayload(toggled),
+                                    title = if (toggled.active) t(lang, "Activar método ${method.name}", "Ativar método ${method.name}") else t(lang, "Desactivar método ${method.name}", "Desativar método ${method.name}"),
+                                    impacts = listOf(
+                                        t(lang, "El método ${method.name} pasa a ${if (toggled.active) "activo" else "inactivo"}.", "O método ${method.name} passa a ${if (toggled.active) "ativo" else "inativo"}."),
+                                        t(lang, "Los pagos ya pedidos no cambian; solo afecta nuevas solicitudes.", "Os pagamentos já pedidos não mudam; só afeta novas solicitações."),
+                                        t(lang, "Requiere tu PIN.", "Requer seu PIN.")
+                                    ),
+                                    confirmLabel = if (toggled.active) t(lang, "Activar", "Ativar") else t(lang, "Desactivar", "Desativar")
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text(if (method.active) t(lang, "Desactivar", "Desativar") else t(lang, "Activar", "Ativar")) }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = {
+                            repo.proposeChange(
+                                type = "payment.method.delete",
+                                payload = jsonObj("name" to method.name),
+                                title = t(lang, "Eliminar método ${method.name}", "Eliminar método ${method.name}"),
+                                impacts = listOf(
+                                    t(lang, "El método ${method.name} desaparece para nuevas solicitudes.", "O método ${method.name} desaparece para novas solicitações."),
+                                    t(lang, "Los pagos anteriores conservan su historial y sus datos.", "Os pagamentos anteriores mantêm seu histórico e seus dados."),
+                                    t(lang, "Requiere tu PIN.", "Requer seu PIN.")
+                                ),
+                                confirmLabel = t(lang, "Eliminar método", "Eliminar método")
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(t(lang, "Eliminar método", "Eliminar método")) }
+                }
+            }
+        }
+        return
+    }
+
+    val newMethod = editing.name.isBlank()
+    var name by remember(editing) { mutableStateOf(editing.name) }
+    var active by remember(editing) { mutableStateOf(editing.active) }
+    var requireAny by remember(editing) { mutableStateOf(editing.requireAnyField) }
+    var fields by remember(editing) { mutableStateOf(editing.fields.ifEmpty { listOf(PaymentField("field_1", "", PaymentFieldType.TEXT, false)) }) }
+    var nextKey by remember(editing) { mutableStateOf(fields.size + 1) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            SubScreenHeader(
+                BankSection.METHODS.icon,
+                if (newMethod) t(lang, "Nuevo método de pago", "Novo método de pagamento") else t(lang, "Editar ${editing.name}", "Editar ${editing.name}"),
+                lang,
+                onBack = { editorOpen = false; localError = null },
+                subtitle = t(lang, "Define los campos que llenará el menor al pedir el pago.", "Defina os campos que o menor preencherá ao pedir o pagamento.")
+            )
+        }
+        item {
+            SectionCard(title = t(lang, "Método", "Método")) {
+                Field(t(lang, "Nombre (ej. Pix, Transferencia, Efectivo)", "Nome (ex. Pix, Transferência, Dinheiro)"), name, { if (it.length <= 40) name = it; localError = null })
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = active, onClick = { active = !active }, label = { Text(t(lang, "Activo", "Ativo")) })
+                    FilterChip(selected = requireAny, onClick = { requireAny = !requireAny }, label = { Text(t(lang, "Exigir algún dato", "Exigir algum dado")) })
+                }
+            }
+        }
+        items(fields.size, key = { idx -> fields[idx].key + "-" + idx }) { idx ->
+            val f = fields[idx]
+            SectionCard(title = t(lang, "Campo ${idx + 1}", "Campo ${idx + 1}")) {
+                Field(t(lang, "Etiqueta visible", "Rótulo visível"), f.label, { v ->
+                    fields = fields.toMutableList().also { it[idx] = f.copy(label = v.take(60)) }
+                    localError = null
+                })
+                Text(t(lang, "Tipo de campo", "Tipo de campo"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ChipPicker(
+                    options = PaymentFieldType.ALL.map { it to paymentFieldTypeLabel(lang, it) },
+                    selected = f.type,
+                    onSelect = { type ->
+                        if (type == PaymentFieldType.PHOTO && fields.any { it.key != f.key && it.type == PaymentFieldType.PHOTO }) {
+                            localError = "too_many_photo_fields"
+                        } else {
+                            fields = fields.toMutableList().also { it[idx] = f.copy(type = type) }
+                            localError = null
+                        }
+                    }
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = f.required, onClick = { fields = fields.toMutableList().also { it[idx] = f.copy(required = !f.required) } }, label = { Text(t(lang, "Obligatorio", "Obrigatório")) })
+                    if (fields.size > 1) {
+                        OutlinedButton(onClick = {
+                            fields = fields.toMutableList().also { it.removeAt(idx) }
+                            localError = null
+                        }) { Text(t(lang, "Quitar campo", "Remover campo")) }
+                    }
+                }
+            }
+        }
+        item {
+            OutlinedButton(
+                onClick = {
+                    if (fields.size < 10) {
+                        var key = "field_$nextKey"
+                        while (fields.any { it.key == key }) { nextKey++; key = "field_$nextKey" }
+                        nextKey++
+                        fields = fields + PaymentField(key, "", PaymentFieldType.TEXT, false)
+                    }
+                },
+                enabled = fields.size < 10,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(t(lang, "Agregar campo", "Adicionar campo")) }
+        }
+        if (localError != null) item { ErrorLine(errorText(lang, localError!!)) }
+        item {
+            PrimaryButton(
+                text = t(lang, "Guardar método con PIN", "Salvar método com PIN"),
+                onClick = {
+                    localError = null
+                    val cleanName = name.trim()
+                    when {
+                        cleanName.isBlank() -> localError = "invalid_name"
+                        fields.isEmpty() -> localError = "missing_payment_fields"
+                        fields.any { it.label.isBlank() } -> localError = "invalid_payment_field"
+                        fields.count { it.type == PaymentFieldType.PHOTO } > 1 -> localError = "too_many_photo_fields"
+                        else -> {
+                            val method = PaymentMethod(
+                                name = editing.name.ifBlank { cleanName },
+                                active = active,
+                                fields = fields.map { it.copy(label = it.label.trim()) },
+                                requireAnyField = requireAny
+                            )
+                            val after = if (newMethod) st.paymentMethods + method else st.paymentMethods.map { if (it.name == editing.name) method else it }
+                            repo.proposeChange(
+                                type = "payment.method.save",
+                                payload = methodPayload(method),
+                                title = if (newMethod) t(lang, "Crear método ${method.name}", "Criar método ${method.name}") else t(lang, "Actualizar método ${method.name}", "Atualizar método ${method.name}"),
+                                impacts = listOf(
+                                    t(lang, "Método ${method.name}: ${if (method.active) "activo" else "inactivo"}, ${method.fields.size} campo(s).", "Método ${method.name}: ${if (method.active) "ativo" else "inativo"}, ${method.fields.size} campo(s)."),
+                                    t(lang, "Campos: " + method.fields.joinToString(", ") { "${it.label}${if (it.required) "*" else ""}" }, "Campos: " + method.fields.joinToString(", ") { "${it.label}${if (it.required) "*" else ""}" }),
+                                    t(lang, "Los menores verán este formulario al pedir un pago con este método. La foto es temporal y solo la ve el Banco.", "Os menores verão este formulário ao pedir um pagamento com este método. A foto é temporária e só o Banco vê."),
+                                    t(lang, "Queda firmado en el Historial y requiere tu PIN.", "Fica assinado no Histórico e requer seu PIN.")
+                                ),
+                                confirmLabel = t(lang, "Guardar método", "Salvar método")
+                            )
+                            editorOpen = false
+                        }
+                    }
+                }
+            )
+        }
+        item {
+            SecondaryButton(
+                text = t(lang, "Cancelar", "Cancelar"),
+                onClick = { editorOpen = false; localError = null }
+            )
+        }
     }
 }

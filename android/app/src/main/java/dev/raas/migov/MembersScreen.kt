@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Key
@@ -162,6 +163,7 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
     var editTarget by remember { mutableStateOf<Member?>(null) }
     var roleTarget by remember { mutableStateOf<Member?>(null) }
     var recoveryTarget by remember { mutableStateOf<Member?>(null) }
+    var deleteTarget by remember { mutableStateOf<Member?>(null) }
 
     val selected = st.members.firstOrNull { it.deviceId == selectedId }
     LaunchedEffect(selectedId, st.members) {
@@ -181,6 +183,7 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
             onEdit = { editTarget = selected },
             onRole = { roleTarget = selected },
             onRecovery = { recoveryTarget = selected },
+            onDelete = { deleteTarget = selected },
             onHelp = { showGuide = true }
         )
     } else {
@@ -309,6 +312,84 @@ fun MembersScreen(ui: UiState, repo: Repository, lang: String) {
     recoveryTarget?.let { target ->
         RecoveryDialog(target = target, lang = lang, repo = repo, onDismiss = { recoveryTarget = null })
     }
+    deleteTarget?.let { target ->
+        DeleteMemberDialog(target = target, st = st, lang = lang, repo = repo, onDismiss = { deleteTarget = null })
+    }
+}
+
+@Composable
+private fun DeleteMemberDialog(
+    target: Member,
+    st: CountryState,
+    lang: String,
+    repo: Repository,
+    onDismiss: () -> Unit
+) {
+    val acc = st.accounts[target.deviceId]
+    val balance = (acc?.freeCents ?: 0L) + (acc?.reservedCents ?: 0L)
+    var moneyAction by remember(target.deviceId) { mutableStateOf("budget") }
+    var error by remember(target.deviceId) { mutableStateOf<String?>(null) }
+    AppDialog(
+        title = t(lang, "¿Borrar a ${target.name}?", "Apagar ${target.name}?"),
+        lang = lang,
+        onDismiss = onDismiss
+    ) {
+        NoticeTip(
+            t(
+                lang,
+                "Se elimina a ${target.name} del país y su dispositivo queda fuera. Antes de borrarlo no debe tener pagos, transferencias, trabajos activos ni multas abiertas.",
+                "${target.name} é removido do país e o aparelho dele fica fora. Antes de apagar não pode ter pagamentos, transferências, trabalhos ativos nem multas abertas."
+            )
+        )
+        Spacer(Modifier.height(8.dp))
+        if (balance > 0) {
+            InfoRow(t(lang, "Dinero del miembro", "Dinheiro do membro"), fmtMoney(balance, st.currency), emphasize = true)
+            Text(t(lang, "¿Qué hacer con ese dinero?", "O que fazer com esse dinheiro?"), style = MaterialTheme.typography.labelMedium)
+            SegmentedToggle(
+                options = listOf(
+                    "budget" to t(lang, "Retribuir al presupuesto", "Devolver ao orçamento"),
+                    "erase" to t(lang, "Borrarlo", "Apagar")
+                ),
+                selected = moneyAction,
+                onSelect = { moneyAction = it; error = null }
+            )
+            Spacer(Modifier.height(4.dp))
+            NoticeTip(
+                if (moneyAction == "budget") {
+                    t(lang, "El saldo libre pasa al presupuesto disponible del país; el menor desaparece.", "O saldo livre passa ao orçamento disponível do país; o menor desaparece.")
+                } else {
+                    t(lang, "El saldo se elimina del sistema; el menor desaparece y la cobertura sube.", "O saldo é apagado do sistema; o menor desaparece e a cobertura sobe.")
+                }
+            )
+        } else {
+            NoticeTip(t(lang, "Este miembro no tiene saldo en su cuenta.", "Este membro não tem saldo na conta."))
+        }
+        if (error != null) ErrorLine(errorText(lang, error!!))
+        Spacer(Modifier.height(10.dp))
+        PrimaryButton(
+            text = t(lang, "Borrar miembro", "Apagar membro"),
+            onClick = {
+                val action = if (balance > 0) moneyAction else "erase"
+                repo.proposeChange(
+                    type = "member.delete",
+                    payload = jsonObj("memberId" to target.deviceId, "moneyAction" to action),
+                    title = t(lang, "Borrar miembro ${target.name}", "Apagar membro ${target.name}"),
+                    impacts = listOf(
+                        t(lang, "${target.name} (${roleName(lang, target.role)}) sale del país y su dispositivo ya no podrá operar.", "${target.name} (${roleName(lang, target.role)}) sai do país e o aparelho dele não poderá mais operar."),
+                        if (balance > 0) {
+                            if (action == "budget") t(lang, "Su saldo de ${fmtMoney(balance, st.currency)} se retribuye al presupuesto disponible del país.", "O saldo de ${fmtMoney(balance, st.currency)} é devolvido ao orçamento disponível do país.")
+                            else t(lang, "Su saldo de ${fmtMoney(balance, st.currency)} se borra del sistema.", "O saldo de ${fmtMoney(balance, st.currency)} é apagado do sistema.")
+                        } else t(lang, "No tiene saldo; no se mueve dinero.", "Não tem saldo; não se move dinheiro."),
+                        t(lang, "Sus pagos y trabajos cerrados quedan en el Historial. Es irreversible y requiere tu PIN.", "Seus pagamentos e trabalhos fechados ficam no Histórico. É irreversível e requer seu PIN.")
+                    ),
+                    confirmLabel = t(lang, "Borrar miembro", "Apagar membro")
+                )
+                onDismiss()
+            }
+        )
+        Spacer(Modifier.height(4.dp))
+        SecondaryButton(t(lang, "Cancelar", "Cancelar"), onClick = onDismiss)
+    }
 }
 
 private fun allowedInviteRoles(role: String, govCount: Int): List<String> = when (role) {
@@ -333,6 +414,7 @@ private fun MemberDetail(
     onEdit: () -> Unit,
     onRole: () -> Unit,
     onRecovery: () -> Unit,
+    onDelete: () -> Unit,
     onHelp: () -> Unit
 ) {
     val st = ui.state ?: return
@@ -345,6 +427,8 @@ private fun MemberDetail(
         (viewerRole == Roles.GOVERNMENT || viewerRole == Roles.BANK) &&
         member.active && !member.settled && !isSelf &&
         !(viewerRole == Roles.BANK && member.role == Roles.GOVERNMENT)
+    val canDelete = viewerRole == Roles.GOVERNMENT && !isSelf && member.active &&
+        !(member.role == Roles.GOVERNMENT && st.members.count { it.role == Roles.GOVERNMENT && it.active } <= 1)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -422,7 +506,7 @@ private fun MemberDetail(
                 )
             }
         } else {
-            if (canEdit || canChangeRole || canRecover) {
+            if (canEdit || canChangeRole || canRecover || canDelete) {
                 item {
                     Text(
                         t(lang, "Ajustes de este miembro", "Ajustes deste membro"),
@@ -482,6 +566,21 @@ private fun MemberDetail(
                             "QR ou código de 24 h para recuperar esta conta em um aparelho novo."
                         ),
                         onClick = onRecovery
+                    )
+                }
+            }
+            if (canDelete) {
+                item {
+                    ActionRow(
+                        icon = Icons.Default.DeleteForever,
+                        title = t(lang, "Borrar miembro", "Apagar membro"),
+                        subtitle = t(
+                            lang,
+                            "Lo elimina del país y decide si su dinero se borra o se retribuye al presupuesto.",
+                            "Remove-o do país e decide se o dinheiro dele é apagado ou devolvido ao orçamento."
+                        ),
+                        onClick = onDelete,
+                        tone = Tone.DANGER
                     )
                 }
             }

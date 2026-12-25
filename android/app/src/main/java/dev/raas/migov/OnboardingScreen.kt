@@ -83,7 +83,7 @@ private fun inviteAllowedForProfile(profile: String, role: String): Boolean = wh
     else -> role == Roles.OBSERVER || role == Roles.MINOR
 }
 
-private fun loadAvatarBase64(context: Context, uri: Uri): String? = try {
+fun loadAvatarBase64(context: Context, uri: Uri): String? = try {
     val src = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
     if (src == null) null else {
         val side = minOf(src.width, src.height)

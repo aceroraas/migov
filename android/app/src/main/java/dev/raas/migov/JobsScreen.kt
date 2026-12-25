@@ -43,8 +43,8 @@ private fun jobsGuide(lang: String): List<String> = listOf(
     ),
     t(
         lang,
-        "Banco paga la nómina: descuenta impuesto y manutención (con ajustes) del bruto, acredita el neto al saldo libre del menor y saca el bruto de la caja real y del presupuesto. La inflación vigente ajusta los pagos nuevos.",
-        "Banco paga a folha: desconta imposto e manutenção (com ajustes) do bruto, credita o líquido no saldo livre do menor e retira o bruto do caixa real e do orçamento. A inflação vigente ajusta os pagamentos novos."
+        "Banco paga la nómina automáticamente al estar en línea cuando Gobierno confirma una entrega (también puedes pagarla a mano): descuenta impuesto y manutención (con ajustes) del bruto, acredita el neto al saldo libre del menor y libera el compromiso. La inflación vigente ajusta los pagos nuevos.",
+        "Banco paga a folha automaticamente ao ficar online quando o Governo confirma uma entrega (você também pode pagar manualmente): desconta imposto e manutenção (com ajustes) do bruto, credita o líquido no saldo livre do menor e libera o compromisso. A inflação vigente ajusta os pagamentos novos."
     ),
     t(
         lang,
@@ -116,10 +116,31 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
                 )
             }
             item {
-                SectionCard(title = t(lang, "Resumen de $month", "Resumo de $month")) {
-                    InfoRow(t(lang, "Trabajos publicados", "Trabalhos publicados"), jobs.size.toString())
-                    InfoRow(t(lang, "Presupuesto disponible", "Orçamento disponível"), fmtMoney(st.budgetAvailableCents, st.currency))
-                    InfoRow(t(lang, "Presupuesto comprometido", "Orçamento comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
+                if (role == Roles.MINOR) {
+                    val availableJobs = jobs.filter { job ->
+                        job.active && !job.cancelled && (
+                            (job.open && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas) ||
+                                (!job.open && job.assigneeId == myId && job.instances.none { it.status != InstanceStatus.REJECTED })
+                        )
+                    }
+                    val totalAvailable = availableJobs.sumOf { job ->
+                        if (job.open) {
+                            val remaining = (job.plazas - job.instances.count { it.status != InstanceStatus.REJECTED }).coerceAtLeast(0)
+                            job.baseCents * remaining
+                        } else {
+                            job.baseCents
+                        }
+                    }
+                    SectionCard(title = t(lang, "Trabajos disponibles", "Trabalhos disponíveis")) {
+                        InfoRow(t(lang, "Trabajos disponibles", "Trabalhos disponíveis"), availableJobs.size.toString(), emphasize = true)
+                        InfoRow(t(lang, "Total por trabajos disponibles", "Total por trabalhos disponíveis"), fmtMoney(totalAvailable, st.currency), emphasize = true)
+                    }
+                } else {
+                    SectionCard(title = t(lang, "Resumen de $month", "Resumo de $month")) {
+                        InfoRow(t(lang, "Trabajos publicados", "Trabalhos publicados"), jobs.size.toString())
+                        InfoRow(t(lang, "Presupuesto disponible", "Orçamento disponível"), fmtMoney(st.budgetAvailableCents, st.currency))
+                        InfoRow(t(lang, "Presupuesto comprometido", "Orçamento comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
+                    }
                 }
             }
             item { Text(t(lang, "Secciones", "Seções"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp, start = 4.dp)) }
@@ -524,7 +545,7 @@ private fun JobsListScreen(
                                                 title = t(lang, "Confirmar entrega de $minor", "Confirmar entrega de $minor"),
                                                 impacts = listOf(
                                                     t(lang, "Entrega de «${job.title}» confirmada al $pct% del pago base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else "", "Entrega de «${job.title}» confirmada em $pct% do pagamento base (${fmtMoney(job.baseCents, st.currency)})." + if (reason.isNotBlank()) " Motivo: $reason" else ""),
-                                                    t(lang, "Se libera el compromiso del trabajo y queda listo para que Banco pague la nómina. Confirmar no paga todavía.", "O compromisso do trabalho é liberado e fica pronto para o Banco pagar a folha. Confirmar ainda não paga."),
+                                                    t(lang, "Queda listo para que el Banco pague la nómina automáticamente al estar en línea. El compromiso sigue reservado hasta el pago; confirmar no paga todavía.", "Fica pronto para o Banco pagar a folha automaticamente ao ficar online. O compromisso segue reservado até o pagamento; confirmar ainda não paga."),
                                                     t(lang, "El pago calculará impuesto ${fmtPctBps(job.captureTaxBps)} y manutención ${fmtPctBps(job.captureMaintenanceBps)} (más ajuste) con la inflación vigente al pagar.", "O pagamento calculará imposto ${fmtPctBps(job.captureTaxBps)} e manutenção ${fmtPctBps(job.captureMaintenanceBps)} (mais ajuste) com a inflação vigente ao pagar."),
                                                     t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
                                                 ),

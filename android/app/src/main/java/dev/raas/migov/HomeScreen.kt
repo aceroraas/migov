@@ -26,6 +26,7 @@ import java.util.Locale
 fun HomeScreen(ui: UiState, lang: String) {
     val st = ui.state ?: return
     val me = st.members.firstOrNull { it.deviceId == ui.identity?.deviceId }
+    val meId = me?.deviceId ?: ""
     val role = me?.role ?: Roles.OBSERVER
     val now = System.currentTimeMillis()
     val rate = Reducer.effectiveRatePpm(st, now)
@@ -197,8 +198,15 @@ fun HomeScreen(ui: UiState, lang: String) {
         }
 
         if (role != Roles.OBSERVER) item {
-            SectionCard(title = t(lang, "Últimos movimientos", "Últimos movimentos")) {
-                val recent = st.ledger.takeLast(6).reversed()
+            SectionCard(
+                title = if (role == Roles.MINOR) {
+                    t(lang, "Mis últimos movimientos", "Meus últimos movimentos")
+                } else {
+                    t(lang, "Últimos movimientos", "Últimos movimentos")
+                }
+            ) {
+                val recent = (if (role == Roles.MINOR) Reducer.minorMovements(st, meId) else st.ledger)
+                    .takeLast(6).reversed()
                 if (recent.isEmpty()) {
                     EmptyState(lang, "Sin movimientos todavía.", "Sem movimentos ainda.")
                 } else {
@@ -215,24 +223,29 @@ fun HomeScreen(ui: UiState, lang: String) {
                 }
             }
         }
-        val summaries = st.monthlySummaries.takeLast(2).reversed()
+        val summaries = (if (role == Roles.MINOR) {
+            st.monthlySummaries.filter { sum -> sum.perMinor.any { it.deviceId == meId } }
+        } else {
+            st.monthlySummaries
+        }).takeLast(2).reversed()
         if (summaries.isNotEmpty()) {
             item {
                 Text(
-                    t(lang, "Cierres mensuales", "Fechamentos mensais"),
+                    if (role == Roles.MINOR) t(lang, "Mis cierres mensuales", "Meus fechamentos mensais") else t(lang, "Cierres mensuales", "Fechamentos mensais"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(top = 8.dp, start = 4.dp)
                 )
             }
             items(summaries, key = { it.month }) { s ->
+                val visiblePerMinor = if (role == Roles.MINOR) s.perMinor.filter { it.deviceId == meId } else s.perMinor
                 SectionCard(title = "${s.month} · " + t(lang, "cerrado", "fechado") + " ${fmtTime(s.closedAt)}") {
                     if (role == Roles.OBSERVER) {
                         InfoRow(t(lang, "Bruto total", "Bruto total"), fmtMoney(s.perMinor.sumOf { it.grossCents }, st.currency))
                         InfoRow(t(lang, "Impuesto total", "Imposto total"), fmtMoney(s.perMinor.sumOf { it.taxCents }, st.currency))
                         InfoRow(t(lang, "Manutención total", "Manutenção total"), fmtMoney(s.perMinor.sumOf { it.maintenanceCents }, st.currency))
                     } else {
-                        s.perMinor.forEach { m ->
+                        visiblePerMinor.forEach { m ->
                             Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                                 Text(m.name, fontWeight = FontWeight.Medium, style = MaterialTheme.typography.bodyMedium)
                                 Text(
@@ -252,11 +265,13 @@ fun HomeScreen(ui: UiState, lang: String) {
                             }
                         }
                     }
-                    if (s.retributionPaidCents > 0) {
+                    if (role != Roles.MINOR && s.retributionPaidCents > 0) {
                         InfoRow(t(lang, "Retribución pagada", "Retribuição paga"), fmtMoney(s.retributionPaidCents, st.currency))
                     }
-                    InfoRow(t(lang, "Presupuesto disponible al cierre", "Orçamento disponível no fechamento"), fmtMoney(s.budgetAvailableCents, st.currency))
-                    InfoRow(t(lang, "Caja real al cierre", "Caixa real no fechamento"), fmtMoney(s.cajaCents, st.currency))
+                    if (role != Roles.MINOR) {
+                        InfoRow(t(lang, "Presupuesto disponible al cierre", "Orçamento disponível no fechamento"), fmtMoney(s.budgetAvailableCents, st.currency))
+                        InfoRow(t(lang, "Caja real al cierre", "Caixa real no fechamento"), fmtMoney(s.cajaCents, st.currency))
+                    }
                 }
             }
         }

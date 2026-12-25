@@ -5,14 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 /**
  * Keeps the process alive and polling the relay while MIGOV is in the background,
@@ -20,8 +12,6 @@ import kotlinx.coroutines.launch
  * data is applied locally and notifications alert the member; unlock only gates the UI.
  */
 class SyncService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var job: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -36,23 +26,13 @@ class SyncService : Service() {
         } catch (_: Exception) {
             // If the OS refuses foreground promotion, WorkManager still retries periodically.
         }
-        if (job == null || job?.isActive != true) {
-            job = scope.launch {
-                while (isActive) {
-                    try {
-                        app?.repo?.syncOnce()
-                    } catch (_: Exception) {
-                    }
-                    delay(8_000L)
-                }
-            }
-        }
+        // Repository owns the role-aware polling loop (30 s adults, adaptive minors).
+        // The foreground service only keeps the process alive like a messenger.
+        app?.repo?.refresh()
         return START_STICKY
     }
 
     override fun onDestroy() {
-        job?.cancel()
-        scope.cancel()
         super.onDestroy()
     }
 

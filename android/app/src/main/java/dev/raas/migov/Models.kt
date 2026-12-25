@@ -13,7 +13,8 @@ object Roles {
     fun rolesForEvent(type: String): Set<String>? = when (type) {
         "country.create", "state.sync" -> setOf(GOVERNMENT, BANK)
         "member.added", "member.recover" -> setOf(GOVERNMENT, BANK)
-        "member.role.set", "member.update" -> setOf(GOVERNMENT)
+        "member.role.set", "member.update", "member.delete" -> setOf(GOVERNMENT)
+        "member.avatar" -> setOf(GOVERNMENT, BANK, MINOR)
         "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
         "retribution.set", "budget.approve" -> setOf(GOVERNMENT)
         "job.publish", "job.confirm", "job.reject", "job.cancel",
@@ -21,6 +22,7 @@ object Roles {
         "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
         "payment.request", "payment.cancel", "transfer.request" -> setOf(MINOR)
         "payroll.issue", "payment.bank", "payment.settle",
+        "payment.method.save", "payment.method.delete",
         "transfer.execute", "transfer.reject",
         "rate.set", "cash.move", "month.close", "minor.settle" -> setOf(BANK)
         else -> null
@@ -161,6 +163,8 @@ data class PaymentRequest(
     val method: String,
     val concept: String,
     val details: String = "",
+    val fields: Map<String, String> = emptyMap(),
+    val fieldDefs: List<PaymentField> = emptyList(),
     val status: String = PaymentStatus.REQUESTED,
     val createdAt: Long = 0,
     val govBy: String = "",
@@ -186,7 +190,48 @@ data class Transfer(
 )
 
 @Serializable
-data class PaymentMethod(val name: String, val active: Boolean = true)
+data class PaymentField(
+    val key: String,
+    val label: String,
+    val type: String = PaymentFieldType.TEXT,
+    val required: Boolean = false
+)
+
+object PaymentFieldType {
+    const val TEXT = "text"
+    const val MULTILINE = "multiline"
+    const val NUMBER = "number"
+    const val PHOTO = "photo"
+    val ALL = listOf(TEXT, MULTILINE, NUMBER, PHOTO)
+}
+
+@Serializable
+data class PaymentMethod(
+    val name: String,
+    val active: Boolean = true,
+    val fields: List<PaymentField> = emptyList(),
+    /** Require at least one configured field to be filled by the minor. */
+    val requireAnyField: Boolean = false
+)
+
+fun defaultPixFields(): List<PaymentField> = listOf(
+    PaymentField("pix_code", "Código Pix (copia e cola)", PaymentFieldType.TEXT, false),
+    PaymentField("pix_qr", "Foto del QR Pix", PaymentFieldType.PHOTO, false),
+    PaymentField("pix_holder", "Titular o banco", PaymentFieldType.TEXT, false)
+)
+
+/** Default Pix method: accepts either the Pix copy-paste code or a QR photo (at least one). */
+fun defaultPaymentMethods(): List<PaymentMethod> = listOf(
+    PaymentMethod("Pix", active = true, fields = defaultPixFields(), requireAnyField = true)
+)
+
+fun PaymentMethod.formFields(): List<PaymentField> =
+    if (fields.isNotEmpty()) fields
+    else if (name.equals("Pix", ignoreCase = true)) defaultPixFields()
+    else emptyList()
+
+fun PaymentMethod.requiresAnyValue(): Boolean =
+    requireAnyField || (name.equals("Pix", ignoreCase = true) && fields.isEmpty())
 
 @Serializable
 data class PendingRate(
@@ -290,7 +335,7 @@ data class CountryState(
     val inflationReason: String = "",
     val inflationReviewAt: Long = 0,
     val goodCitizenEnabled: Boolean = false,
-    val paymentMethods: List<PaymentMethod> = listOf(PaymentMethod("Pix")),
+    val paymentMethods: List<PaymentMethod> = defaultPaymentMethods(),
     val jobs: List<Job> = emptyList(),
     val fines: List<Fine> = emptyList(),
     val paymentRequests: List<PaymentRequest> = emptyList(),

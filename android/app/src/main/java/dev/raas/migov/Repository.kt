@@ -141,18 +141,41 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         }
     }
 
+    private fun localRoleLocked(): String =
+        localMemberLocked()?.role ?: data.identity?.role ?: ""
+
+    /** Minor has something waiting for an adult response, so short-term polling makes sense. */
+    private fun minorHasPendingLocked(): Boolean {
+        val st = data.state ?: return false
+        val me = localMemberLocked() ?: return false
+        if (me.role != Roles.MINOR) return false
+        val id = me.deviceId
+        return st.paymentRequests.any {
+            it.minorId == id && it.status in listOf(PaymentStatus.REQUESTED, PaymentStatus.GOV_APPROVED, PaymentStatus.READY)
+        } || st.transfers.any {
+            it.fromId == id && it.status == "REQUESTED"
+        } || st.fines.any {
+            it.minorId == id && it.status in listOf(FineStatus.PENDING, FineStatus.APPEAL_PENDING)
+        } || st.jobs.any { job ->
+            job.active && !job.cancelled && job.instances.any {
+                it.minorId == id && it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED)
+            }
+        }
+    }
+
     private suspend fun loop() {
         while (true) {
             // Sync also while the UI is PIN-locked or the app is in background (notifications + data).
             val hasIdentity = mutex.withLock { data.identity != null && secrets != null }
             if (hasIdentity) {
                 syncOnce()
-                val waitingForState = mutex.withLock { data.state == null }
-                val delayMs: Long = when {
-                    waitingForState && relayStatus == RelayStatus.ONLINE -> 2500L
-                    waitingForState -> 5000L
-                    relayStatus == RelayStatus.ONLINE -> 5000L
-                    else -> 10000L
+                val delayMs = mutex.withLock {
+                    pollDelayMs(
+                        role = localRoleLocked(),
+                        waitingForState = data.state == null,
+                        minorPending = minorHasPendingLocked(),
+                        online = relayStatus == RelayStatus.ONLINE
+                    )
                 }
                 delay(delayMs)
             } else {
@@ -276,6 +299,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         confirmLabel: String = ""
     ) {
         scope.launch {
+            // A minor first refreshes from the relay to be up to date, then submits the request.
+            ensureLoaded()
+            if (mutex.withLock { localMemberLocked()?.role == Roles.MINOR }) syncOnce()
             var auto = false
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
@@ -316,6 +342,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
 
     fun confirmPendingChange(pin: String? = null) {
         scope.launch {
+            ensureLoaded()
+            if (mutex.withLock { localMemberLocked()?.role == Roles.MINOR }) syncOnce()
             var sent = false
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
@@ -517,7 +545,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                     createdAt = now,
                     createdBy = identity.deviceId,
                     members = listOf(member),
-                    paymentMethods = listOf(PaymentMethod("Pix"))
+                    paymentMethods = defaultPaymentMethods()
                 )
                 val eventId = newEventId()
                 val payload = buildJsonObject {
@@ -862,6 +890,11 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     fun resetDevice() {
         scope.launch {
             mutex.withLock {
+                ensureLoadedLockedOnly()
+                if (data.identity?.role == Roles.MINOR || localMemberLocked()?.role == Roles.MINOR) {
+                    setFlashLocked("minor_cannot_reset", false)
+                    return@withLock
+                }
                 val lang = data.language
                 store.wipe()
                 data = AppData(language = lang)
@@ -1590,19 +1623,50 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         return sentAny
     }
 
+    /**
+     * Bank pays Government-confirmed payroll automatically when online (routine emission, no
+     * extra vote), matching the domain rule that there is no unpaid payroll queue. A Bank member
+     * can still press "Pagar nómina" manually; already-paid instances are never paid twice.
+     */
+    private fun autoIssuePayrollLocked(): Boolean {
+        val st = data.state ?: return false
+        val me = localMemberLocked() ?: return false
+        if (me.role != Roles.BANK) return false
+        if (lastInboxCount >= 100) return false
+        val pending = Reducer.pendingPayroll(st).take(24)
+        if (pending.isEmpty()) return false
+        var sentAny = false
+        for ((jobId, instanceId) in pending) {
+            val cur = data.state ?: break
+            val job = cur.jobs.firstOrNull { it.id == jobId } ?: continue
+            val inst = job.instances.firstOrNull { it.id == instanceId } ?: continue
+            if (inst.status != InstanceStatus.CONFIRMED) continue
+            if (sendLocked("payroll.issue", jsonObj("jobId" to jobId, "instanceId" to instanceId)) == null) {
+                sentAny = true
+            } else {
+                break
+            }
+        }
+        return sentAny
+    }
+
     private suspend fun syncLocked() {
         ensureLoadedLockedOnly()
         if (data.identity == null || secrets == null) return
         syncing = true
         publish()
         try {
-            val healthy = transport.health(data.relayUrl)
-            if (!healthy) {
-                relayStatus = RelayStatus.OFFLINE
-                lastError = "server_down"
-                return
+            // When already online, go straight to the actual mailbox request (fewer relay hits).
+            // Health is only probed when unknown/offline; any failed sync marks the relay offline.
+            if (relayStatus != RelayStatus.ONLINE) {
+                val healthy = transport.health(data.relayUrl)
+                if (!healthy) {
+                    relayStatus = RelayStatus.OFFLINE
+                    lastError = "server_down"
+                    return
+                }
+                relayStatus = RelayStatus.ONLINE
             }
-            relayStatus = RelayStatus.ONLINE
             lastInboxCount = 0
             var err: String? = ensureRegisteredLocked()
             if (err == null) err = flushOutboxLocked()
@@ -1610,6 +1674,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             // Responses generated while processing the inbox (join/recover/state.request) go out now.
             if (err == null && data.events.any { !it.uploaded }) err = flushOutboxLocked()
             if (err == null && autoClosePendingMonthsLocked()) {
+                err = flushOutboxLocked()
+            }
+            if (err == null && autoIssuePayrollLocked()) {
                 err = flushOutboxLocked()
             }
             if (err == "server_down") {
@@ -1706,6 +1773,21 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         const val PIN_MAX_ATTEMPTS = 5
         const val PIN_LOCK_MS = 60_000L
 
+        // Relay polling policy: adults poll every 30 s; minors only burst briefly while waiting
+        // for an adult response, otherwise they sync on open/action plus a 5 min fallback.
+        const val POLL_ADULT_MS = 30_000L
+        const val POLL_MINOR_PENDING_MS = 15_000L
+        const val POLL_MINOR_IDLE_MS = 300_000L
+        const val POLL_OFFLINE_MS = 60_000L
+
+        fun pollDelayMs(role: String, waitingForState: Boolean, minorPending: Boolean, online: Boolean): Long = when {
+            waitingForState && online -> 2_500L
+            waitingForState -> 5_000L
+            role == Roles.MINOR -> if (minorPending) (if (online) POLL_MINOR_PENDING_MS else POLL_MINOR_PENDING_MS * 2) else POLL_MINOR_IDLE_MS
+            !online -> POLL_OFFLINE_MS
+            else -> POLL_ADULT_MS
+        }
+
         /** Rejections that may resolve once a later event (relay serverSeq order) is applied. */
         fun isTransientError(code: String): Boolean =
             code == "not_bootstrapped" || code in TRANSIENT_REDUCER_ERRORS
@@ -1714,9 +1796,10 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         val ALWAYS_PIN_TYPES = setOf(
             "job.publish",
             "payment.gov", "payment.bank", "payment.settle",
+            "payment.method.save", "payment.method.delete",
             "budget.approve", "cash.move",
             "minor.settle",
-            "rate.set", "member.role.set", "member.recover"
+            "rate.set", "member.role.set", "member.recover", "member.delete"
         )
 
         fun requiresPinFor(type: String, approvalMode: String): Boolean =
@@ -1741,7 +1824,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         /** Government changes that, with 2 active Government members, deserve a second review. */
         val DUAL_GOV_REVIEW_TYPES = setOf(
             "budget.approve", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
-            "retribution.set", "member.role.set", "member.recover"
+            "retribution.set", "member.role.set", "member.recover", "member.delete"
         )
     }
 }

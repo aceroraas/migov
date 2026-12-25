@@ -45,6 +45,20 @@ class UiLogicTest {
         assertTrue(Repository.requiresPinFor("job.accept", "PIN"))
     }
 
+    @Test fun roleBasedRelayPollingPolicy() {
+        // Adults: one mailbox poll every 30 s online, 60 s offline.
+        assertEquals(30_000L, Repository.pollDelayMs(Roles.GOVERNMENT, waitingForState = false, minorPending = false, online = true))
+        assertEquals(30_000L, Repository.pollDelayMs(Roles.BANK, waitingForState = false, minorPending = false, online = true))
+        assertEquals(60_000L, Repository.pollDelayMs(Roles.GOVERNMENT, waitingForState = false, minorPending = false, online = false))
+        // Minor: no continuous polling when idle; short burst only while awaiting an adult answer.
+        assertEquals(300_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = false, online = true))
+        assertEquals(15_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = true))
+        assertEquals(30_000L, Repository.pollDelayMs(Roles.MINOR, waitingForState = false, minorPending = true, online = false))
+        // Joining/recovering still waits quickly for the initial snapshot.
+        assertEquals(2_500L, Repository.pollDelayMs(Roles.MINOR, waitingForState = true, minorPending = false, online = true))
+        assertEquals(5_000L, Repository.pollDelayMs(Roles.BANK, waitingForState = true, minorPending = false, online = false))
+    }
+
     @Test fun outOfOrderFundingErrorsAreRetriedNotDropped() {
         listOf("insufficient_cash", "insufficient_budget", "coverage_below_100", "insufficient_free", "budget_not_approved").forEach {
             assertTrue("$it must be retried", Repository.isTransientError(it))

@@ -57,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/inbox", s.auth(http.HandlerFunc(s.handleInbox)))
 	mux.Handle("POST /v1/acks", s.auth(http.HandlerFunc(s.handleAcks)))
 	mux.Handle("GET /v1/me", s.auth(http.HandlerFunc(s.handleMe)))
+	mux.Handle("POST /v1/country/delete", s.auth(http.HandlerFunc(s.handleCountryDelete)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
 	})
@@ -288,6 +289,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}, s.cfg.MaxDevicesCountry)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrCountryDeleted):
+			writeError(w, http.StatusGone, "country_deleted", "this country was deleted")
 		case errors.Is(err, ErrQuota):
 			writeError(w, http.StatusConflict, "country_full", "device limit reached for this country")
 		case strings.Contains(err.Error(), "another country"):
@@ -458,6 +461,49 @@ func (s *Server) handleAcks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"acked": acked})
+}
+
+type deleteCountryRequest struct {
+	RequestedAt int64  `json:"requestedAt"`
+	Signature   string `json:"signature"`
+}
+
+// handleCountryDelete purges all relay-side data for the authenticated device's country.
+// The relay still does not know roles or business rules: it validates only the device's
+// Ed25519 signature over migov-country-delete-v1 + countryId + deviceId + requestedAt.
+// The app enforces that only Government (with PIN) can trigger it.
+func (s *Server) handleCountryDelete(w http.ResponseWriter, r *http.Request) {
+	dev := deviceFromContext(r.Context())
+	ip := clientIPFromContext(r.Context())
+	if !s.ipEvents.Allow(ip, time.Now()) || !s.devEvents.Allow(dev.ID, time.Now()) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests, slow down")
+		return
+	}
+	var req deleteCountryRequest
+	if err := decodeJSON(w, r, 16*1024, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_json", "invalid request body")
+		return
+	}
+	now := time.Now().UnixMilli()
+	if req.RequestedAt <= 0 || req.RequestedAt < now-5*60*1000 || req.RequestedAt > now+5*60*1000 {
+		writeError(w, http.StatusBadRequest, "bad_request", "stale or invalid requestedAt")
+		return
+	}
+	if err := verifyEd25519(dev.SigPubKey, req.Signature, countryDeleteSigningString(dev.CountryID, dev.ID, req.RequestedAt)); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_signature", "country delete proof invalid")
+		return
+	}
+	if err := s.store.DeleteCountry(dev.CountryID); err != nil {
+		log.Printf("delete country: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"countryId":  dev.CountryID,
+		"serverTime": now,
+	})
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {

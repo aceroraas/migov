@@ -1314,6 +1314,62 @@ class ReducerTest {
         assertEquals(2, st.jobs.first { it.id == "two-slots" }.instances.map { it.minorId }.toSet().size)
     }
 
+    @Test fun jobCancelDeleteOnlyForUnworkedAndNeverInHistory() {
+        var st = base(approvedMonth = "2026-02", budget = 100_000)
+        st = apply(st, ev("pub-del", "job.publish", govId, jsonObj(
+            "id" to "del-1", "title" to "Directo", "description" to "", "baseCents" to 1000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0
+        ), t0))
+        fail(st, ev("del-bank", "job.delete", bankId, jsonObj("jobId" to "del-1")), "forbidden")
+        // A real accepted delivery can neither be cancelled nor deleted.
+        var working = apply(st, ev("acc-del", "job.accept", m1, jsonObj("jobId" to "del-1"), t0 + 10))
+        fail(working, ev("can-work", "job.cancel", govId, jsonObj("jobId" to "del-1")), "job_has_active_instances")
+        fail(working, ev("del-work", "job.delete", govId, jsonObj("jobId" to "del-1")), "job_has_work")
+        working = apply(working, ev("comp-del", "job.complete", m1, jsonObj("jobId" to "del-1", "instanceId" to "acc-del", "note" to "ok"), t0 + 20))
+        working = apply(working, ev("conf-del", "job.confirm", govId, jsonObj("jobId" to "del-1", "instanceId" to "acc-del", "percent" to 100, "reason" to ""), t0 + 30))
+        assertTrue(working.jobs.first { it.id == "del-1" }.instances.any { it.status == InstanceStatus.PAID })
+        // Paid/completed jobs are read-only historical accounting records.
+        fail(working, ev("can-paid", "job.cancel", govId, jsonObj("jobId" to "del-1")), "job_has_active_instances")
+        fail(working, ev("del-paid", "job.delete", govId, jsonObj("jobId" to "del-1")), "job_has_work")
+
+        // Cancel an unworked open job: releases budget, marks cancelled, and writes no ledger/history entry.
+        var openSt = apply(st, ev("pub-open-del", "job.publish", govId, jsonObj(
+            "id" to "open-del", "title" to "Abierto", "description" to "", "baseCents" to 2000L,
+            "open" to true, "assigneeId" to null, "plazas" to 2, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0
+        ), t0 + 1))
+        assertEquals(95_000L, openSt.budgetAvailableCents)
+        assertEquals(5000L, openSt.budgetCommittedCents)
+        val ledgerBeforeCancel = openSt.ledger.size
+        val cancelled = apply(openSt, ev("can-open", "job.cancel", govId, jsonObj("jobId" to "open-del", "reason" to "x"), t0 + 2))
+        val cj = cancelled.jobs.first { it.id == "open-del" }
+        assertTrue(cj.cancelled)
+        assertFalse(cj.active)
+        assertEquals(0L, cj.committedCents)
+        assertEquals(1000L, cancelled.budgetCommittedCents)
+        assertEquals(99_000L, cancelled.budgetAvailableCents)
+        assertEquals(ledgerBeforeCancel, cancelled.ledger.size)
+        // Deleting a cancelled/unworked job removes it completely and is not written to history either.
+        val deletedCancelled = apply(cancelled, ev("del-cancelled", "job.delete", govId, jsonObj("jobId" to "open-del"), t0 + 3))
+        assertTrue(deletedCancelled.jobs.none { it.id == "open-del" })
+        assertEquals(ledgerBeforeCancel, deletedCancelled.ledger.size)
+
+        // Delete an active unworked job directly: removes it and releases its commitment.
+        var fresh = base(approvedMonth = "2026-02", budget = 100_000)
+        fresh = apply(fresh, ev("pub-del2", "job.publish", govId, jsonObj(
+            "id" to "del-2", "title" to "Borrar", "description" to "", "baseCents" to 1500L,
+            "open" to true, "assigneeId" to null, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "PAYROLL", "payDay" to 5
+        ), t0 + 4))
+        val ledgerBeforeDelete = fresh.ledger.size
+        val afterDelete = apply(fresh, ev("del-direct", "job.delete", govId, jsonObj("jobId" to "del-2"), t0 + 5))
+        assertTrue(afterDelete.jobs.none { it.id == "del-2" })
+        assertEquals(100_000L, afterDelete.budgetAvailableCents)
+        assertEquals(0L, afterDelete.budgetCommittedCents)
+        assertEquals(ledgerBeforeDelete, afterDelete.ledger.size)
+    }
+
     @Test fun openJobMaxPerMinorAppliesPerDayOnSameOccurrence() {
         var st = base(approvedMonth = "2026-02", free1 = 0, caja = 1_000_000, budget = 100_000)
         st = apply(st, ev("pub-day", "job.publish", govId, jsonObj(

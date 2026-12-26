@@ -315,6 +315,7 @@ object Reducer {
                 "job.confirm" -> confirmJob(state, event)
                 "job.reject" -> rejectJob(state, event)
                 "job.cancel" -> cancelJob(state, event)
+                "job.delete" -> deleteJob(state, event)
                 "payroll.issue" -> issuePayroll(state, event)
                 "fine.create" -> createFine(state, event)
                 "fine.accept" -> acceptFine(state, event)
@@ -979,17 +980,33 @@ object Reducer {
         val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
         val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
         if (!job.active || job.cancelled) return fail(s, "job_inactive")
-        if (job.instances.any { it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED) }) {
-            return fail(s, "job_has_active_instances")
-        }
+        // Worked/completed jobs are historical accounting records: never cancel or delete them.
+        if (job.instances.any { it.status != InstanceStatus.REJECTED }) return fail(s, "job_has_active_instances")
         val release = job.committedCents.coerceAtLeast(0)
         val nj = job.copy(active = false, cancelled = true, committedCents = 0)
-        var ns = s.copy(
+        // Cancelled jobs are not completed jobs; keep them only as internal tombstones (hidden from lists
+        // and not added to the ledger/history, as requested).
+        val ns = s.copy(
             jobs = s.jobs.map { if (it.id == jobId) nj else it },
             budgetCommittedCents = max(0, s.budgetCommittedCents - release),
             budgetAvailableCents = s.budgetAvailableCents + release
         )
-        ns = addLedger(ns, e, "Trabajo cancelado: ${job.title}", release, refId = jobId)
+        return ok(ns)
+    }
+
+    /** GOV removes a job that has no real work (only rejected instances or none). Releases its commitment. */
+    private fun deleteJob(s: CountryState, e: EventInput): ReduceOutcome {
+        if (!isGov(s, e)) return fail(s, "forbidden")
+        val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
+        val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
+        if (job.instances.any { it.status != InstanceStatus.REJECTED }) return fail(s, "job_has_work")
+        val release = if (job.active && !job.cancelled) job.committedCents.coerceAtLeast(0) else 0L
+        // Deleted jobs disappear completely from the app and are not written to the ledger/history.
+        val ns = s.copy(
+            jobs = s.jobs.filter { it.id != jobId },
+            budgetCommittedCents = max(0, s.budgetCommittedCents - release),
+            budgetAvailableCents = s.budgetAvailableCents + release
+        )
         return ok(ns)
     }
 

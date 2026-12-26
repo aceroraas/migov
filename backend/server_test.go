@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -213,5 +214,79 @@ func TestRejectsBadSignature(t *testing.T) {
 	resp, _ := doReq(t, "POST", ts.URL+"/v1/events", a.token, ev)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", resp.StatusCode)
+	}
+}
+
+func TestCountryDeletePurgesEverythingAndKeepsOnlyMarker(t *testing.T) {
+	store, err := OpenStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := NewServer(loadConfig(), store, "test")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	a := makeDevice(t, ts, "MIG-DEL")
+	b := makeDevice(t, ts, "MIG-DEL")
+	payloads := map[string]string{
+		a.deviceID: base64.StdEncoding.EncodeToString([]byte("a")),
+		b.deviceID: base64.StdEncoding.EncodeToString([]byte("b")),
+	}
+	ev := Envelope{
+		EventID: "evt-del-0001", CountryID: "MIG-DEL",
+		SenderDeviceID: a.deviceID, SenderPubKey: a.sigPub,
+		CreatedAt: time.Now().UnixMilli(), Seq: 1, Type: "test.ping",
+		Recipients: []string{a.deviceID, b.deviceID}, Payloads: payloads, PayloadHashes: hashesFor(payloads),
+	}
+	priv := ed25519.NewKeyFromSeed(a.privateKeySeed)
+	ev.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(envelopeSigningString(&ev))))
+	resp, _ := doReq(t, "POST", ts.URL+"/v1/events", a.token, ev)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("put event: %d", resp.StatusCode)
+	}
+
+	now := time.Now().UnixMilli()
+	// Wrong signature must not purge anything.
+	bad := base64.StdEncoding.EncodeToString(make([]byte, 64))
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/country/delete", a.token, map[string]any{"requestedAt": now, "signature": bad})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad delete signature: expected 400 got %d", resp.StatusCode)
+	}
+	// Stale timestamp rejected.
+	stale := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(countryDeleteSigningString("MIG-DEL", a.deviceID, now-10*60*1000))))
+	resp, _ = doReq(t, "POST", ts.URL+"/v1/country/delete", a.token, map[string]any{"requestedAt": now - 10*60*1000, "signature": stale})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("stale delete: expected 400 got %d", resp.StatusCode)
+	}
+
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(countryDeleteSigningString("MIG-DEL", a.deviceID, now))))
+	resp, out := doReq(t, "POST", ts.URL+"/v1/country/delete", a.token, map[string]any{"requestedAt": now, "signature": sig})
+	if resp.StatusCode != http.StatusOK || out["deleted"] != true {
+		t.Fatalf("delete country failed: %d %v", resp.StatusCode, out)
+	}
+	// Old tokens no longer work.
+	resp, _ = doReq(t, "GET", ts.URL+"/v1/inbox", b.token, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old token after delete: expected 401 got %d", resp.StatusCode)
+	}
+	// No devices, events, deliveries or tombstones remain; only the tiny marker.
+	for _, table := range []string{"devices", "events", "deliveries", "tombstones"} {
+		var n int
+		if err := store.db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("table %s not purged: %d rows", table, n)
+		}
+	}
+	var markers int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM deleted_countries WHERE country_id='MIG-DEL'`).Scan(&markers); err != nil || markers != 1 {
+		t.Fatalf("expected one deletion marker, got %d err=%v", markers, err)
+	}
+	// Re-registering the deleted country is rejected with 410 and the marker remains.
+	_, regErr := store.Register(Device{ID: "dev-new-000000000001", CountryID: "MIG-DEL"}, 10)
+	if !errors.Is(regErr, ErrCountryDeleted) {
+		t.Fatalf("expected ErrCountryDeleted, got %v", regErr)
 	}
 }

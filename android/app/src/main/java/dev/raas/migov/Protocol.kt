@@ -54,6 +54,12 @@ data class InboxResponse(
 )
 
 @Serializable
+data class DeleteCountryRequest(val requestedAt: Long, val signature: String)
+
+@Serializable
+data class DeleteCountryResponse(val deleted: Boolean = false, val countryId: String = "", val serverTime: Long = 0)
+
+@Serializable
 data class AckRequest(val eventIds: List<String>)
 
 @Serializable
@@ -83,6 +89,12 @@ fun registerSigningString(deviceId: String, countryId: String, sigPubKey: String
         "$countryId\n" +
         "$sigPubKey\n" +
         encPubKey
+
+fun countryDeleteSigningString(countryId: String, deviceId: String, requestedAt: Long): String =
+    "migov-country-delete-v1\n" +
+        "$countryId\n" +
+        "$deviceId\n" +
+        requestedAt.toString()
 
 fun envelopeSigningString(env: Envelope): String {
     val recipients = env.recipients.sorted()

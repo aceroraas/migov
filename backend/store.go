@@ -19,10 +19,11 @@ import (
 )
 
 var (
-	ErrDuplicate   = errors.New("duplicate")
-	ErrNotFound    = errors.New("not found")
-	ErrQuota       = errors.New("quota exceeded")
-	ErrUnknownRecp = errors.New("unknown recipient")
+	ErrDuplicate      = errors.New("duplicate")
+	ErrNotFound       = errors.New("not found")
+	ErrQuota          = errors.New("quota exceeded")
+	ErrUnknownRecp    = errors.New("unknown recipient")
+	ErrCountryDeleted = errors.New("country deleted")
 )
 
 type Device struct {
@@ -103,6 +104,10 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deleted_countries (
+  country_id TEXT PRIMARY KEY,
+  deleted_at INTEGER NOT NULL
+);
 INSERT OR IGNORE INTO meta(key, value) VALUES ('server_seq', 0);
 `
 
@@ -132,6 +137,14 @@ func (s *Store) Register(d Device, maxPerCountry int) (string, error) {
 		return "", err
 	}
 	defer tx.Rollback()
+
+	var deleted int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM deleted_countries WHERE country_id=?`, d.CountryID).Scan(&deleted); err != nil {
+		return "", err
+	}
+	if deleted > 0 {
+		return "", ErrCountryDeleted
+	}
 
 	var existingCountry string
 	err = tx.QueryRow(`SELECT country_id FROM devices WHERE device_id=?`, d.ID).Scan(&existingCountry)
@@ -353,6 +366,33 @@ func (s *Store) Ack(deviceID string, eventIDs []string, ttl time.Duration) (int,
 		return 0, err
 	}
 	return acked, nil
+}
+
+// DeleteCountry purges every relay record for a country (devices, envelopes, deliveries,
+// tombstones) and keeps only a tiny deletion marker so old devices receive 410 country_deleted
+// on their next registration attempt and wipe themselves instead of recreating the country.
+func (s *Store) DeleteCountry(countryID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM deliveries WHERE event_id IN (SELECT event_id FROM events WHERE country_id=?)`, countryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM events WHERE country_id=?`, countryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM tombstones WHERE country_id=?`, countryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM devices WHERE country_id=?`, countryID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO deleted_countries(country_id, deleted_at) VALUES(?,?)`, countryID, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CountDevicesCountry(countryID string) (int, error) {

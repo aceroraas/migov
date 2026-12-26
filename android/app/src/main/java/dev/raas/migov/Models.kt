@@ -17,7 +17,7 @@ object Roles {
         "member.avatar" -> setOf(GOVERNMENT, BANK, MINOR)
         "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
         "retribution.set", "budget.approve" -> setOf(GOVERNMENT)
-        "job.publish", "job.confirm", "job.reject", "job.cancel",
+        "job.publish", "job.confirm", "job.reject", "job.cancel", "job.delete",
         "fine.create", "fine.appeal.resolve", "fine.indulto", "payment.gov" -> setOf(GOVERNMENT)
         "job.accept", "job.complete", "fine.accept", "fine.appeal", "fine.pay",
         "payment.request", "payment.cancel", "transfer.request" -> setOf(MINOR)

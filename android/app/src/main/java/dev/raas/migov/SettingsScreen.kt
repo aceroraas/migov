@@ -102,7 +102,7 @@ fun SettingsScreen(ui: UiState, repo: Repository, lang: String) {
         SettingsSection.BACKUP -> SettingsBackupScreen(repo, lang, onBack)
         SettingsSection.CONNECTION -> SettingsConnectionScreen(ui, repo, lang, onBack)
         SettingsSection.UPDATES -> SettingsUpdatesScreen(ui, repo, lang, role = meRole, onBack = onBack)
-        SettingsSection.DANGER -> SettingsDangerScreen(repo, lang, onBack)
+        SettingsSection.DANGER -> SettingsDangerScreen(ui, repo, lang, onBack)
     }
 }
 
@@ -1042,8 +1042,12 @@ private fun SettingsUpdatesScreen(ui: UiState, repo: Repository, lang: String, r
 }
 
 @Composable
-private fun SettingsDangerScreen(repo: Repository, lang: String, onBack: () -> Unit) {
+private fun SettingsDangerScreen(ui: UiState, repo: Repository, lang: String, onBack: () -> Unit) {
     var confirmReset by remember { mutableStateOf(false) }
+    val st = ui.state
+    val myId = ui.identity?.deviceId ?: ""
+    val me = st?.members?.firstOrNull { it.deviceId == myId && it.active }
+    val isGov = me?.hasRole(Roles.GOVERNMENT) == true
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -1057,6 +1061,38 @@ private fun SettingsDangerScreen(repo: Repository, lang: String, onBack: () -> U
                 onBack = onBack,
                 subtitle = t(lang, "Acciones irreversibles en este dispositivo.", "Ações irreversíveis neste aparelho.")
             )
+        }
+        if (isGov && st != null) {
+            item {
+                SectionCard(title = t(lang, "Eliminar el país", "Excluir o país")) {
+                    NoticeTip(
+                        t(
+                            lang,
+                            "Borra «${st.name}» de todos los dispositivos y pide al relay que elimine sus sobres, buzones y dispositivos. El relay solo conserva una marca mínima de país eliminado para que los demás dispositivos sepan borrarse al sincronizar. No se puede deshacer y requiere conexión y tu PIN.",
+                            "Apaga «${st.name}» de todos os aparelhos e pede ao relay que elimine seus envelopes, caixas e dispositivos. O relay só guarda uma marca mínima de país excluído para que os outros aparelhos saibam se apagar ao sincronizar. Não pode ser desfeito e requer conexão e seu PIN."
+                        )
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            repo.proposeChange(
+                                type = "country.delete",
+                                payload = jsonObj("confirm" to true),
+                                title = t(lang, "Eliminar país «${st.name}»", "Excluir país «${st.name}»"),
+                                impacts = listOf(
+                                    t(lang, "Se borran los datos, claves, saldos, trabajos, multas e historial de este país en este dispositivo.", "Apagam-se os dados, chaves, saldos, trabalhos, multas e histórico deste país neste aparelho."),
+                                    t(lang, "El relay elimina todos los sobres, entregas pendientes y registros de dispositivos del país; no guarda el contenido del país.", "O relay elimina todos os envelopes, entregas pendentes e registros de aparelhos do país; não guarda o conteúdo do país."),
+                                    t(lang, "Los demás dispositivos se borrarán solos al sincronizar. Es irreversible y pide tu PIN.", "Os outros aparelhos se apagarão sozinhos ao sincronizar. É irreversível e pede seu PIN.")
+                                ),
+                                confirmLabel = t(lang, "Eliminar país", "Excluir país")
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(t(lang, "Eliminar país", "Excluir país"))
+                    }
+                }
+            }
         }
         item {
             SectionCard(title = t(lang, "Restablecer este dispositivo", "Redefinir este aparelho")) {

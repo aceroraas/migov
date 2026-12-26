@@ -34,7 +34,8 @@ class UiLogicTest {
     @Test fun importantActionsAlwaysRequirePinEvenInAutoMode() {
         listOf(
             "job.publish", "payment.gov", "payment.bank", "payment.settle",
-            "budget.approve", "cash.move", "minor.settle", "rate.set", "member.role.set", "member.recover"
+            "budget.approve", "cash.move", "minor.settle", "rate.set", "member.role.set", "member.recover",
+            "job.cancel", "job.delete", "country.delete"
         ).forEach { type ->
             assertTrue("$type must require PIN in AUTO", Repository.requiresPinFor(type, "AUTO"))
             assertTrue("$type must require PIN in CONFIRM", Repository.requiresPinFor(type, "CONFIRM"))

@@ -310,6 +310,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 when {
                     data.state == null -> "not_joined"
                     me == null -> "forbidden_or_status"
+                    type == "country.delete" && !me.hasRole(Roles.GOVERNMENT) -> "forbidden"
                     !me.hasRole(Roles.GOVERNMENT) && !me.hasRole(Roles.BANK) && !me.hasRole(Roles.MINOR) -> "forbidden"
                     pinRequired && secrets?.pinHash.isNullOrBlank() -> "no_pin_set"
                     !pinRequired && data.approvalMode == "AUTO" -> {
@@ -345,6 +346,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             ensureLoaded()
             if (mutex.withLock { localMemberLocked()?.role == Roles.MINOR }) syncOnce()
             var sent = false
+            var deleteCountry = false
             val err = mutex.withLock {
                 ensureLoadedLockedOnly()
                 val pc = pendingChange ?: return@withLock "rejected"
@@ -352,13 +354,23 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                     verifyRequiredPinLocked(pin.orEmpty())?.let { return@withLock it }
                 }
                 pendingChange = null
-                val e = sendLocked(pc.type, pc.payload)
-                if (e != null) publish()
-                sent = e == null
-                e
+                if (pc.type == "country.delete") {
+                    // The relay purge must succeed before wiping this device; this keeps the
+                    // country data out of the mailbox too (not only on the phones).
+                    publish()
+                    deleteCountry = true
+                    null
+                } else {
+                    val e = sendLocked(pc.type, pc.payload)
+                    if (e != null) publish()
+                    sent = e == null
+                    e
+                }
             }
             if (err != null) {
                 flashAsync(err, false)
+            } else if (deleteCountry) {
+                deleteCountryAndPurgeRelay()
             } else if (sent) {
                 flashAsync("saved", true)
                 syncOnce()
@@ -910,6 +922,106 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 publish()
             }
         }
+    }
+
+    /** Local wipe after the relay confirms the country deletion (or reports it was already deleted). */
+    private fun wipeCountryDataLocked(flashCode: String = "country_deleted") {
+        val lang = data.language
+        val relay = data.relayUrl
+        store.wipe()
+        data = AppData(language = lang, relayUrl = relay)
+        secrets = null
+        unlocked = true
+        pinError = false
+        relayStatus = RelayStatus.UNKNOWN
+        lastError = null
+        pendingChange = null
+        deferredAttempts.clear()
+        loaded = true
+        flash = flashCode
+        flashOk = false
+        persistLocked()
+        publish()
+    }
+
+    /**
+     * Government deletion of the entire country: signed purge request to the relay first
+     * (removes devices, envelopes, deliveries and tombstones; keeps only a tiny country_deleted
+     * marker so other devices wipe themselves on next sync), then wipe this device.
+     * Requires the relay to be reachable; the local-only reset remains available offline.
+     */
+    private suspend fun deleteCountryAndPurgeRelay() {
+        val err = mutex.withLock {
+            ensureLoadedLockedOnly()
+            val st = data.state ?: return@withLock "not_joined"
+            val id = data.identity ?: return@withLock "no_identity"
+            val sec = secrets ?: return@withLock "no_secrets"
+            val me = st.members.firstOrNull { it.deviceId == id.deviceId && it.active }
+            if (me == null || !me.hasRole(Roles.GOVERNMENT)) return@withLock "forbidden"
+            var token = sec.deviceToken
+            if (token.isBlank()) {
+                val regErr = registerLocked()
+                if (regErr == "country_deleted") {
+                    wipeCountryDataLocked()
+                    return@withLock null
+                }
+                if (regErr != null) return@withLock regErr
+                token = secrets?.deviceToken.orEmpty()
+            }
+            val now = System.currentTimeMillis()
+            val seed = try {
+                Crypto.unb64(sec.sigSeedB64)
+            } catch (_: Exception) {
+                return@withLock "keystore_error"
+            }
+            val sig = Crypto.b64(
+                Crypto.signEd25519(
+                    seed,
+                    countryDeleteSigningString(st.countryId, id.deviceId, now).toByteArray(Charsets.UTF_8)
+                )
+            )
+            val req = DeleteCountryRequest(now, sig)
+            var resultErr: String? = null
+            for (attempt in 0..1) {
+                try {
+                    transport.deleteCountry(data.relayUrl, token, req)
+                    resultErr = null
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: RelayException) {
+                    if (e.status == 401 && attempt == 0) {
+                        val regErr = refreshTokenLocked()
+                        if (regErr == "country_deleted") {
+                            resultErr = null
+                            break
+                        }
+                        if (regErr != null) {
+                            resultErr = regErr
+                            break
+                        }
+                        token = secrets?.deviceToken.orEmpty()
+                        continue
+                    }
+                    if (e.errorCode == "country_deleted") {
+                        resultErr = null
+                        break
+                    }
+                    resultErr = if (e.status == 404 || e.status == 405) "relay_update_required"
+                    else (e.errorCode ?: "delete_country_failed_${e.status}")
+                    break
+                } catch (e: IOException) {
+                    resultErr = "server_down"
+                    break
+                } catch (e: Exception) {
+                    resultErr = "delete_country_failed"
+                    break
+                }
+            }
+            if (resultErr == null) wipeCountryDataLocked()
+            resultErr
+        }
+        if (err != null) flashAsync(err, false)
     }
 
     // ---- state-changing events -------------------------------------------
@@ -1719,7 +1831,11 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             if (err == null) maybeStartApprovedUpdateLocked()
             if (err == null) reportUpdateStatusLocked()
             if (err == null && data.events.any { !it.uploaded }) err = flushOutboxLocked()
-            if (err == "server_down") {
+            if (err == "country_deleted") {
+                // Another Government device deleted the country: relay purged everything and
+                // answered 410 on re-registration. Wipe this device too.
+                wipeCountryDataLocked("country_deleted")
+            } else if (err == "server_down") {
                 relayStatus = RelayStatus.OFFLINE
                 lastError = "server_down"
             } else if (err != null) {
@@ -1839,8 +1955,8 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             "payment.method.save", "payment.method.delete", "payment.method.seed",
             "budget.approve", "cash.move",
             "minor.settle",
-            "rate.set", "member.role.set", "member.recover", "member.delete",
-            "app.update.approve", "app.update.cancel"
+            "rate.set", "job.cancel", "job.delete", "member.role.set", "member.recover", "member.delete",
+            "country.delete", "app.update.approve", "app.update.cancel"
         )
 
         fun requiresPinFor(type: String, approvalMode: String): Boolean =
@@ -1865,7 +1981,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         /** Government changes that, with 2 active Government members, deserve a second review. */
         val DUAL_GOV_REVIEW_TYPES = setOf(
             "budget.approve", "rules.set", "maintenance.adjust", "inflation.set", "inflation.clear",
-            "retribution.set", "member.role.set", "member.recover", "member.delete"
+            "retribution.set", "member.role.set", "member.recover", "member.delete", "country.delete"
         )
     }
 }

@@ -179,7 +179,7 @@ fun OnboardingScreen(ui: UiState, repo: Repository, lang: String) {
 
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
         when (screen) {
-            "welcome" -> WelcomeScreen(lang, repo, onAccess = { screen = "profile" }, onRecover = { screen = "recover" })
+            "welcome" -> WelcomeScreen(ui, lang, repo, onAccess = { screen = "profile" }, onRecover = { screen = "recover" })
             "profile" -> ProfilePickerScreen(lang, repo, onBack = { screen = "welcome" }) { chosen ->
                 profile = chosen
                 screen = if (chosen == "gov") "government" else "join"
@@ -205,13 +205,17 @@ fun OnboardingScreen(ui: UiState, repo: Repository, lang: String) {
 }
 
 @Composable
-private fun WelcomeScreen(lang: String, repo: Repository, onAccess: () -> Unit, onRecover: () -> Unit) {
+private fun WelcomeScreen(ui: UiState, lang: String, repo: Repository, onAccess: () -> Unit, onRecover: () -> Unit) {
     Column(
         Modifier.fillMaxSize().systemBarsPadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             LanguageSwitch(lang, repo)
+        }
+        if (ui.flash == "country_deleted") {
+            Spacer(Modifier.height(8.dp))
+            FlashBanner(ui.flash, ui.flashOk, lang) { repo.clearFlash() }
         }
         Spacer(Modifier.weight(1f))
         BrandMark(size = 84.dp)

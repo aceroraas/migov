@@ -18,6 +18,7 @@ interface RelayTransport {
     suspend fun putEvent(baseUrl: String, token: String, env: Envelope): PutEventResponse
     suspend fun inbox(baseUrl: String, token: String, limit: Int = 100, waitSec: Int = 0): InboxResponse
     suspend fun ack(baseUrl: String, token: String, eventIds: List<String>): AckResponse
+    suspend fun deleteCountry(baseUrl: String, token: String, req: DeleteCountryRequest): DeleteCountryResponse
 }
 
 class RelayException(val status: Int, val errorCode: String?, message: String) : Exception(message)
@@ -75,6 +76,15 @@ class HttpRelayTransport(private val client: OkHttpClient = defaultClient()) : R
             .url(endpoint(baseUrl, "/v1/acks"))
             .header("Authorization", "Bearer $token")
             .post(AppJson.encodeToString(AckRequest(eventIds)).toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return client.executeJson(request)
+    }
+
+    override suspend fun deleteCountry(baseUrl: String, token: String, req: DeleteCountryRequest): DeleteCountryResponse {
+        val request = Request.Builder()
+            .url(endpoint(baseUrl, "/v1/country/delete"))
+            .header("Authorization", "Bearer $token")
+            .post(AppJson.encodeToString(req).toRequestBody(JSON_MEDIA_TYPE))
             .build()
         return client.executeJson(request)
     }

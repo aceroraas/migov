@@ -25,6 +25,15 @@ func registerSigningString(deviceID, countryID, sigPubKey, encPubKey string) str
 	}, "\n")
 }
 
+func countryDeleteSigningString(countryID, deviceID string, requestedAt int64) string {
+	return strings.Join([]string{
+		"migov-country-delete-v1",
+		countryID,
+		deviceID,
+		strconv.FormatInt(requestedAt, 10),
+	}, "\n")
+}
+
 func envelopeSigningString(env *Envelope) string {
 	recipients := append([]string(nil), env.Recipients...)
 	sort.Strings(recipients)

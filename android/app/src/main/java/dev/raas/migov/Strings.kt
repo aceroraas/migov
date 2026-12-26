@@ -33,6 +33,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "invalid_max_per_minor" -> t(lang, "La cantidad de veces debe ser entre 1 y 1000.", "A quantidade de vezes deve ser entre 1 e 1000.")
     "max_instances_reached" -> t(lang, "Ese menor ya alcanzó el máximo de veces para este trabajo.", "Esse menor já atingiu o máximo de vezes para este trabalho.")
     "payroll_not_due" -> t(lang, "La nómina aún no llega a su fecha de pago.", "A folha ainda não chegou à data de pagamento.")
+    "job_has_work" -> t(lang, "Ese trabajo ya tiene entregas hechas; no se puede eliminar, solo queda como histórico.", "Esse trabalho já tem entregas feitas; não pode ser eliminado, só fica como histórico.")
     "camera_permission" -> t(lang, "Permiso de cámara denegado; puedes adjuntar la foto desde la galería.", "Permissão de câmera negada; você pode anexar a foto da galeria.")
     "camera_error" -> t(lang, "No se pudo abrir la cámara en este dispositivo.", "Não foi possível abrir a câmera neste aparelho.")
     "cannot_delete_self" -> t(lang, "No puedes borrar tu propia cuenta de miembro.", "Você não pode apagar sua própria conta de membro.")
@@ -163,7 +164,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "no_government" -> t(lang, "Debe existir al menos un miembro de Gobierno.", "Deve existir pelo menos um membro do Governo.")
     "no_members" -> t(lang, "El país no tiene miembros.", "O país não tem membros.")
     "job_inactive" -> t(lang, "El trabajo ya no está activo.", "O trabalho não está mais ativo.")
-    "job_has_active_instances" -> t(lang, "El trabajo tiene entregas activas; ciérralas antes de cancelar.", "O trabalho tem entregas ativas; encerre-as antes de cancelar.")
+    "job_has_active_instances" -> t(lang, "Ese trabajo ya tiene trabajo hecho o en curso; no se puede cancelar ni eliminar, solo queda como información histórica.", "Esse trabalho já tem trabalho feito ou em andamento; não pode ser cancelado nem excluído, só fica como informação histórica.")
     "already_active_instance" -> t(lang, "Ya tienes una entrega activa de este trabajo.", "Você já tem uma entrega ativa deste trabalho.")
     "already_has_instance" -> t(lang, "Ya existe una entrega para ese trabajo.", "Já existe uma entrega para esse trabalho.")
     "fine_already_closed" -> t(lang, "La multa ya está cerrada.", "A multa já está fechada.")
@@ -191,6 +192,9 @@ fun errorText(lang: String, code: String): String = when (code) {
     "sync_failed" -> t(lang, "No se pudo sincronizar. Reintentando…", "Não foi possível sincronizar. Tentando de novo…")
     "register_failed" -> t(lang, "No se pudo registrar el dispositivo en el relay.", "Não foi possível registrar o aparelho no relay.")
     "inbox_failed" -> t(lang, "No se pudo leer el buzón.", "Não foi possível ler a caixa de entrada.")
+    "country_deleted" -> t(lang, "Este país fue eliminado. Tus datos locales se borraron.", "Este país foi excluído. Seus dados locais foram apagados.")
+    "delete_country_failed" -> t(lang, "No se pudo avisar al relay para eliminar el país; inténtalo de nuevo con conexión.", "Não foi possível avisar o relay para excluir o país; tente de novo com conexão.")
+    "relay_update_required" -> t(lang, "El relay actual no permite eliminar el país (requiere relay 1.2.0). No se borró nada; actualiza el relay o usa Restablecer este dispositivo.", "O relay atual não permite excluir o país (requer relay 1.2.0). Nada foi apagado; atualize o relay ou use Redefinir este aparelho.")
     else -> t(lang, "No se pudo completar la acción ($code).", "Não foi possível concluir a ação ($code).")
 }
 

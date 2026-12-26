@@ -59,6 +59,21 @@ migov-register-v1\n
 
 `seq` es un contador local del autor; el orden global lo asigna el relay como `serverSeq` (no firmado).
 
+## Eliminación del país
+
+- Gobierno (con PIN) puede **Eliminar el país** desde Ajustes → Zona peligrosa. La app firma y envía `POST /v1/country/delete`; el relay valida la firma del dispositivo registrado y borra del país todos los dispositivos, sobres, entregas y tombstones. Solo conserva una marca mínima `deleted_countries(country_id, deleted_at)` (sin contenido del país) para que los demás dispositivos reciban `410 country_deleted` al reintentar registrarse y borren sus datos locales.
+- Mensaje firmado (`migov-country-delete-v1`):
+
+```text
+migov-country-delete-v1\n
+{countryId}\n
+{deviceId}\n
+{requestedAt}
+```
+
+- `requestedAt` en milisegundos; el relay rechaza peticiones con más de 5 minutos de diferencia. El relay no conoce roles: la app solo permite esta acción a Gobierno; el relay solo comprueba que quien firma es el dispositivo autenticado de ese país.
+- Si el relay no está disponible o no soporta el endpoint, la app no borra nada localmente y muestra el error; **Restablecer este dispositivo** sigue disponible como borrado local sin conexión.
+
 `payloadHashes[r]` es el SHA-256 (hex) de los bytes descifrados en Base64 de `payloads[r]`. El relay valida que cada hash corresponda a su payload antes de aceptar el sobre; en el inbox entrega solo el ciphertext del destinatario, pero conserva todos los hashes para que la firma siga siendo verificable.
 
 Mensaje firmado (UTF-8), con `recipients` ordenados alfabéticamente:
@@ -95,11 +110,12 @@ Base configurable en la app (por defecto `https://migov.raasdev.xyz`). Respuesta
 
 | Método | Ruta | Auth | Cuerpo / Query | Respuesta |
 | --- | --- | --- | --- | --- |
-| GET | `/healthz` | no | — | `{"ok":true,"service":"migov-relay","version":"1.0.0","time":"…"}` |
+| GET | `/healthz` | no | — | `{"ok":true,"service":"migov-relay","version":"1.2.0","time":"…"}` |
 | POST | `/v1/devices/register` | no | `{deviceId,countryId,sigPubKey,encPubKey,signature}` | 201 `{deviceId,deviceToken,serverTime}` |
 | POST | `/v1/events` | Bearer | Sobre completo | 201/200 `{eventId,serverSeq,duplicate}` |
 | GET | `/v1/inbox?limit=100&wait=20` | Bearer | — | `{events:[sobre recortado a mi payload + serverSeq],pending,serverTime}` |
 | POST | `/v1/acks` | Bearer | `{eventIds:[…]}` | `{acked}` |
+| POST | `/v1/country/delete` | Bearer | `{requestedAt,signature}` | `{deleted,countryId,serverTime}` (purga todo el país; deja solo la marca de borrado) |
 
 - `Authorization: Bearer <deviceToken>`.
 - Registrar de nuevo el mismo `deviceId` (misma llave Ed25519 y país) rota el token; el registro en otro país se rechaza.

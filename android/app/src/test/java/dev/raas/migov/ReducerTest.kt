@@ -1278,6 +1278,64 @@ class ReducerTest {
         assertEquals(2, promoted.members.count { it.hasRole(Roles.GOVERNMENT) && it.active })
     }
 
+    @Test fun recurringOpenJobVacanciesArePerOccurrenceDay() {
+        var st = base(approvedMonth = "2026-02", caja = 1_000_000, budget = 100_000)
+        st = apply(st, ev("pub-rec-open", "job.publish", govId, jsonObj(
+            "id" to "rec-open", "title" to "Reparto", "description" to "", "baseCents" to 1000L,
+            "open" to true, "assigneeId" to null, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0,
+            "repeatDays" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(3)); add(kotlinx.serialization.json.JsonPrimitive(5))
+            },
+            "maxPerMinor" to 1
+        ), t0))
+        val wed = "rec-open-2026-02-11"
+        val fri = "rec-open-2026-02-13"
+        // Someone takes Wednesday's occurrence: only that Wednesday is occupied, not all Wednesdays/Fridays.
+        st = apply(st, ev("rec-wed-m1", "job.accept", m1, jsonObj("jobId" to wed), t0 + 10))
+        fail(st, ev("rec-wed-m2", "job.accept", m2, jsonObj("jobId" to wed), t0 + 11), "no_plazas")
+        st = apply(st, ev("rec-fri-m2", "job.accept", m2, jsonObj("jobId" to fri), t0 + 12))
+        // Another Wednesday (next week) is independent and still free for m1/m2.
+        st = apply(st, ev("rec-wed2-m2", "job.accept", m2, jsonObj("jobId" to "rec-open-2026-02-18"), t0 + 13))
+        assertEquals(1, st.jobs.first { it.id == wed }.instances.size)
+        assertEquals(1, st.jobs.first { it.id == fri }.instances.size)
+        assertEquals(1, st.jobs.first { it.id == "rec-open-2026-02-18" }.instances.size)
+        // A 2-plaza open job lets two different minors take it independently.
+        st = apply(st, ev("pub-two", "job.publish", govId, jsonObj(
+            "id" to "two-slots", "title" to "Dos plazas", "description" to "", "baseCents" to 1000L,
+            "open" to true, "assigneeId" to null, "plazas" to 2, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0, "maxPerMinor" to 1
+        ), t0 + 20))
+        val m3 = member("min3000000000000001", Roles.MINOR, "D3", "u3")
+        st = apply(st, ev("add-m3", "member.added", govId, jsonObj("member" to memberPayload(m3))))
+        st = apply(st, ev("two-m1", "job.accept", m1, jsonObj("jobId" to "two-slots"), t0 + 30))
+        st = apply(st, ev("two-m2", "job.accept", m2, jsonObj("jobId" to "two-slots"), t0 + 31))
+        fail(st, ev("two-m3", "job.accept", m3.deviceId, jsonObj("jobId" to "two-slots"), t0 + 32), "no_plazas")
+        assertEquals(2, st.jobs.first { it.id == "two-slots" }.instances.map { it.minorId }.toSet().size)
+    }
+
+    @Test fun openJobMaxPerMinorAppliesPerDayOnSameOccurrence() {
+        var st = base(approvedMonth = "2026-02", free1 = 0, caja = 1_000_000, budget = 100_000)
+        st = apply(st, ev("pub-day", "job.publish", govId, jsonObj(
+            "id" to "open-day", "title" to "Diario", "description" to "", "baseCents" to 1000L,
+            "open" to true, "assigneeId" to null, "plazas" to 5, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0, "maxPerMinor" to 2
+        ), t0))
+        // First attempt accepted, still active -> cannot accept a second simultaneous one.
+        st = apply(st, ev("d-acc1", "job.accept", m1, jsonObj("jobId" to "open-day"), t0 + 10))
+        fail(st, ev("d-acc-while-active", "job.accept", m1, jsonObj("jobId" to "open-day"), t0 + 11), "already_active_instance")
+        st = apply(st, ev("d-comp1", "job.complete", m1, jsonObj("jobId" to "open-day", "instanceId" to "d-acc1", "note" to "ok"), t0 + 20))
+        st = apply(st, ev("d-conf1", "job.confirm", govId, jsonObj("jobId" to "open-day", "instanceId" to "d-acc1", "percent" to 100, "reason" to ""), t0 + 25))
+        // After completing/approving the first, one more is allowed today (maxPerMinor=2).
+        st = apply(st, ev("d-acc2", "job.accept", m1, jsonObj("jobId" to "open-day"), t0 + 30))
+        st = apply(st, ev("d-comp2", "job.complete", m1, jsonObj("jobId" to "open-day", "instanceId" to "d-acc2", "note" to "ok"), t0 + 40))
+        st = apply(st, ev("d-conf2", "job.confirm", govId, jsonObj("jobId" to "open-day", "instanceId" to "d-acc2", "percent" to 100, "reason" to ""), t0 + 45))
+        fail(st, ev("d-acc3", "job.accept", m1, jsonObj("jobId" to "open-day"), t0 + 50), "max_instances_reached")
+        // Another minor is unaffected by m1's daily limit.
+        st = apply(st, ev("d-acc-m2", "job.accept", m2, jsonObj("jobId" to "open-day"), t0 + 60))
+        assertEquals(3, st.jobs.first { it.id == "open-day" }.instances.size)
+    }
+
     @Test fun jobDirectPaymentAndScheduledPayrollFlow() {
         var st = base(approvedMonth = "2026-02", free1 = 0, caja = 1_000_000, budget = 100_000)
         // Direct payment: Government confirms and the minor is paid in the same event.
@@ -1349,8 +1407,9 @@ class ReducerTest {
         val wed = occurrences.first { it.id == "weekly-2026-02-11" }
         st = apply(st, ev("acc-wed", "job.accept", m1, jsonObj("jobId" to wed.id), t0 + 100))
         assertEquals(1, st.jobs.first { it.id == wed.id }.instances.size)
-        // Same minor already did one occurrence of the series; maxPerMinor=1 blocks the next one.
-        fail(st, ev("acc-fri", "job.accept", m1, jsonObj("jobId" to friThisWeek.id), t0 + 200), "max_instances_reached")
+        // maxPerMinor applies per day/occurrence: Friday (another day/job) is still allowed.
+        st = apply(st, ev("acc-fri", "job.accept", m1, jsonObj("jobId" to friThisWeek.id), t0 + 200))
+        assertEquals(1, st.jobs.first { it.id == friThisWeek.id }.instances.size)
     }
 
     // ---------- budget plan, cash tracker, month close order ----------

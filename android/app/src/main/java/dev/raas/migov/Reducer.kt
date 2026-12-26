@@ -836,22 +836,21 @@ object Reducer {
         val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
         if (!job.active || job.cancelled) return fail(s, "job_inactive")
         if (job.deadlineAt > 0 && e.createdAt > job.deadlineAt) return fail(s, "job_expired")
+        // COMPLETED does not block another attempt today (only an in-progress one or a pending payroll confirmation does).
+        val activeStatuses = listOf(InstanceStatus.ACCEPTED, InstanceStatus.CONFIRMED)
+        val hasActive = job.instances.any { it.minorId == e.authorDeviceId && it.status in activeStatuses }
+        // maxPerMinor applies per day/occurrence: each dated job occurrence is one day, so count
+        // non-rejected instances of this same occurrence for the minor.
+        val doneToday = job.instances.count { it.minorId == e.authorDeviceId && it.status != InstanceStatus.REJECTED }
         if (!job.open) {
             if (job.assigneeId != e.authorDeviceId) return fail(s, "not_assigned")
-            if (job.instances.any { it.minorId == e.authorDeviceId }) return fail(s, "already_has_instance")
+            if (hasActive || doneToday >= job.maxPerMinor.coerceAtLeast(1)) return fail(s, "already_has_instance")
         } else {
-            if (job.instances.any { it.minorId == e.authorDeviceId && it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.COMPLETED, InstanceStatus.CONFIRMED) }) {
-                return fail(s, "already_active_instance")
-            }
+            if (hasActive) return fail(s, "already_active_instance")
             val consumed = job.instances.count { it.status != InstanceStatus.REJECTED }
             if (consumed >= job.plazas) return fail(s, "no_plazas")
+            if (doneToday >= job.maxPerMinor.coerceAtLeast(1)) return fail(s, "max_instances_reached")
         }
-        // Weekly recurrence / repeat limit: count non-rejected instances across the whole series.
-        val groupId = job.seriesId.ifBlank { job.id }
-        val usedByMinor = s.jobs.filter { it.seriesId.ifBlank { it.id } == groupId }.sumOf { j ->
-            j.instances.count { it.minorId == e.authorDeviceId && it.status != InstanceStatus.REJECTED }
-        }
-        if (usedByMinor >= job.maxPerMinor.coerceAtLeast(1)) return fail(s, "max_instances_reached")
         val inst = JobInstance(id = e.eventId, minorId = e.authorDeviceId, status = InstanceStatus.ACCEPTED, acceptedAt = e.createdAt)
         val nj = job.copy(instances = job.instances + inst)
         var ns = s.copy(jobs = s.jobs.map { if (it.id == jobId) nj else it })

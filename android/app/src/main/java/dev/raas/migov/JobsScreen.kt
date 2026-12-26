@@ -82,8 +82,25 @@ private fun isJobExpired(job: Job, now: Long): Boolean = job.deadlineAt in 1..no
 /** Completed/closed jobs or jobs without vacancies no longer belong in "Todos los trabajos". */
 private fun isJobCompleted(job: Job, now: Long): Boolean {
     if (!job.active || job.cancelled || isJobExpired(job, now)) return true
-    return if (job.open) job.instances.count { it.status != InstanceStatus.REJECTED } >= job.plazas
-    else job.instances.isNotEmpty()
+    return if (job.open) {
+        job.instances.count { it.status != InstanceStatus.REJECTED } >= job.plazas
+    } else {
+        val assignee = job.assigneeId ?: return true
+        job.instances.count { it.minorId == assignee && it.status != InstanceStatus.REJECTED } >= job.maxPerMinor.coerceAtLeast(1)
+    }
+}
+
+/** Variant used by tests/tools where only the no-vacancy rule matters (no expiry). */
+fun jobHasVacancies(job: Job): Boolean {
+    if (!job.active || job.cancelled) return false
+    return if (job.open) {
+        job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas
+    } else {
+        val assignee = job.assigneeId ?: return false
+        val done = job.instances.count { it.minorId == assignee && it.status != InstanceStatus.REJECTED }
+        job.instances.none { it.minorId == assignee && it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.CONFIRMED) } &&
+            done < job.maxPerMinor.coerceAtLeast(1)
+    }
 }
 
 @Composable
@@ -139,11 +156,15 @@ fun JobsScreen(ui: UiState, repo: Repository, lang: String) {
             item {
                 if (isMinor) {
                     val nowMs = System.currentTimeMillis()
+                    val activeStatuses = setOf(InstanceStatus.ACCEPTED, InstanceStatus.CONFIRMED)
                     val availableJobs = jobs.filter { job ->
+                        val doneByMe = job.instances.count { it.minorId == myId && it.status != InstanceStatus.REJECTED }
+                        val workingNow = job.instances.any { it.minorId == myId && it.status in activeStatuses }
                         job.active && !job.cancelled && !isJobCompleted(job, nowMs) &&
-                            Reducer.minorCanSeeJob(job, nowMs, st.timezone) && (
+                            Reducer.minorCanSeeJob(job, nowMs, st.timezone) &&
+                            !workingNow && doneByMe < job.maxPerMinor.coerceAtLeast(1) && (
                             (job.open && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas) ||
-                                (!job.open && job.assigneeId == myId && job.instances.none { it.status != InstanceStatus.REJECTED })
+                                (!job.open && job.assigneeId == myId && doneByMe == 0)
                         )
                     }
                     val totalAvailable = availableJobs.sumOf { job ->
@@ -350,7 +371,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Field(t(lang, "Veces que un menor puede hacerlo", "Vezes que um menor pode fazer"), maxPerMinorText, { maxPerMinorText = it.filter { c -> c.isDigit() }; localError = null }, numeric = true)
+                Field(t(lang, "Veces por día que un menor puede hacerlo", "Vezes por dia que um menor pode fazer"), maxPerMinorText, { maxPerMinorText = it.filter { c -> c.isDigit() }; localError = null }, numeric = true)
                 if (repeatWeekly) {
                     val previewDates = if (repeatDays.isNotEmpty()) Reducer.recurringDates(System.currentTimeMillis(), repeatDays.toList(), st.timezone) else emptyList()
                     val previewBase = parseAmountCents(baseText) ?: 0L
@@ -385,7 +406,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                             base == null || base <= 0 -> localError = t(lang, "Pago base inválido.", "Pagamento base inválido.")
                             open && plazas < 1 -> localError = t(lang, "Plazas inválidas.", "Vagas inválidas.")
                             repeatWeekly && repeatDays.isEmpty() -> localError = t(lang, "Elige al menos un día de repetición.", "Escolha ao menos um dia de repetição.")
-                            maxPerMinor < 1 || maxPerMinor > 1000 -> localError = t(lang, "Veces inválidas (1 a 1000).", "Vezes inválidas (1 a 1000).")
+                            maxPerMinor < 1 || maxPerMinor > 1000 -> localError = t(lang, "Veces por día inválidas (1 a 1000).", "Vezes por dia inválidas (1 a 1000).")
                             !open && (target == null || minors.none { it.deviceId == target }) -> localError = t(lang, "Elige un menor asignado.", "Escolha um menor atribuído.")
                             else -> {
                                 val commit = base * plazas.toLong()
@@ -420,7 +441,7 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                                             "Compromete ${fmtMoney(commit, st.currency)}: disponible ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}.",
                                             "Compromete ${fmtMoney(commit, st.currency)}: disponível ${fmtMoney(st.budgetAvailableCents, st.currency)} → ${fmtMoney(st.budgetAvailableCents - commit, st.currency)}; comprometido ${fmtMoney(st.budgetCommittedCents, st.currency)} → ${fmtMoney(st.budgetCommittedCents + commit, st.currency)}."
                                         ),
-                                        t(lang, "Pago: " + (if (payMode == "DIRECT") "directo al aprobar" else "nómina el " + weekdayShort(lang, payDay)) + " · Veces por menor: $maxPerMinor" + if (repeatWeekly) " · Repite: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (fechas automáticas)" else "", "Pagamento: " + (if (payMode == "DIRECT") "direto ao aprovar" else "folha na " + weekdayShort(lang, payDay)) + " · Vezes por menor: $maxPerMinor" + if (repeatWeekly) " · Repete: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (datas automáticas)" else ""),
+                                        t(lang, "Pago: " + (if (payMode == "DIRECT") "directo al aprobar" else "nómina el " + weekdayShort(lang, payDay)) + " · Veces por día por menor: $maxPerMinor" + if (repeatWeekly) " · Repite: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (fechas automáticas)" else "", "Pagamento: " + (if (payMode == "DIRECT") "direto ao aprovar" else "folha na " + weekdayShort(lang, payDay)) + " · Vezes por dia por menor: $maxPerMinor" + if (repeatWeekly) " · Repete: " + repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " (datas automáticas)" else ""),
                                         t(lang, "Requiere el plan de $month aprobado por Gobierno y tu PIN; publicar no mueve dinero por sí solo.", "Requer o plano de $month aprovado pelo Governo e seu PIN; publicar não move dinheiro sozinho."),
                                         t(lang, "Queda firmado en el Historial.", "Fica assinado no Histórico.")
                                     ),
@@ -475,7 +496,13 @@ private fun JobsListScreen(
             JobFilter.REVIEW -> job.instances.any { it.status == InstanceStatus.COMPLETED }
             JobFilter.PAYROLL -> job.instances.any { it.status == InstanceStatus.CONFIRMED }
             JobFilter.MINE -> !completedJob(job) && (job.instances.any { it.minorId == myId } || job.assigneeId == myId)
-            JobFilter.OPEN -> job.open && !completedJob(job) && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas
+            JobFilter.OPEN -> job.open && !completedJob(job) && job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas &&
+                (!isMinor || run {
+                    val activeStatuses = setOf(InstanceStatus.ACCEPTED, InstanceStatus.CONFIRMED)
+                    val doneByMe = job.instances.count { it.minorId == myId && it.status != InstanceStatus.REJECTED }
+                    job.instances.none { it.minorId == myId && it.status in activeStatuses } &&
+                        doneByMe < job.maxPerMinor.coerceAtLeast(1)
+                })
             JobFilter.COMPLETED -> {
                 if (isMinor) completedJob(job) && job.instances.any { it.minorId == myId }
                 else completedJob(job)
@@ -535,13 +562,15 @@ private fun JobsListScreen(
                 isBank && filter == JobFilter.PAYROLL -> job.instances.filter { it.status == InstanceStatus.CONFIRMED }
                 else -> emptyList()
             }
+            val doneByMe = myInstances.count { it.status != InstanceStatus.REJECTED }
+            val workingNow = myInstances.any { it.status in listOf(InstanceStatus.ACCEPTED, InstanceStatus.CONFIRMED) }
             val canAccept = isMinor && me?.settled != true && job.active && !job.cancelled &&
                 !(job.deadlineAt > 0 && System.currentTimeMillis() > job.deadlineAt) &&
+                !workingNow && doneByMe < job.maxPerMinor.coerceAtLeast(1) &&
                 (if (job.open) {
-                    job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas &&
-                        myInstances.none { it.status in activeInstanceStatuses }
+                    job.instances.count { it.status != InstanceStatus.REJECTED } < job.plazas
                 } else {
-                    job.assigneeId == myId && myInstances.none { it.status != InstanceStatus.REJECTED }
+                    job.assigneeId == myId
                 })
             val canCancel = isGov && job.active && !job.cancelled &&
                 job.instances.none { it.status in activeInstanceStatuses }
@@ -602,7 +631,7 @@ private fun JobsListScreen(
                 )
                 if (job.repeatDays.isNotEmpty()) {
                     Text(
-                        t(lang, "Repite: ", "Repete: ") + job.repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " · " + t(lang, "máx. ${job.maxPerMinor} vez/veces por menor", "máx. ${job.maxPerMinor} vez/vezes por menor"),
+                        t(lang, "Repite: ", "Repete: ") + job.repeatDays.sorted().joinToString(", ") { weekdayShort(lang, it) } + " · " + t(lang, "máx. ${job.maxPerMinor} vez/veces por día por menor", "máx. ${job.maxPerMinor} vez/vezes por dia por menor"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -1325,7 +1325,7 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
                 markAppliedLocked(env.eventId)
                 markSeenLocked(env.eventId)
                 ackIds += env.eventId
-                if (!appForeground && env.senderDeviceId != id.deviceId) {
+                if (env.senderDeviceId != id.deviceId && (!appForeground || env.type == "job.publish")) {
                     val role = out.state?.members?.firstOrNull { it.deviceId == id.deviceId }?.role.orEmpty()
                     Notifier.notifyEvent(appContext, data.language, out.state!!, role, id.deviceId, env.type, payloadObj)
                 }

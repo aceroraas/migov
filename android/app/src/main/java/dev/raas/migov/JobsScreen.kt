@@ -388,6 +388,16 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                         InfoRow(t(lang, "Trabajos a publicar (mismo pago)", "Trabalhos a publicar (mesmo pagamento)"), previewDates.size.toString(), emphasize = true)
                         InfoRow(t(lang, "Presupuesto que consume", "Orçamento que consome"), fmtMoney(previewTotal, st.currency), emphasize = true)
                         InfoRow(t(lang, "Disponible después", "Disponível depois"), fmtMoney(st.budgetAvailableCents - previewTotal, st.currency))
+                        if (previewBase > 0 && previewTotal > st.budgetAvailableCents) {
+                            Spacer(Modifier.height(4.dp))
+                            ErrorLine(
+                                t(
+                                    lang,
+                                    "No alcanza el presupuesto: faltan ${fmtMoney(previewTotal - st.budgetAvailableCents, st.currency)}. No se puede publicar más trabajo del que el dinero permite.",
+                                    "O orçamento não basta: faltam ${fmtMoney(previewTotal - st.budgetAvailableCents, st.currency)}. Não se pode publicar mais trabalho do que o dinheiro permite."
+                                )
+                            )
+                        }
                         if (previewDates.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
                             Text(t(lang, "Fechas de cada trabajo:", "Datas de cada trabalho:"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -407,6 +417,10 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                         val plazas = if (open) (plazasText.toIntOrNull() ?: 0) else 1
                         val target = assigneeId
                         val maxPerMinor = maxPerMinorText.toIntOrNull() ?: 0
+                        val occurrenceCount = if (repeatWeekly && repeatDays.isNotEmpty()) {
+                            Reducer.recurringDates(System.currentTimeMillis(), repeatDays.toList(), st.timezone).size
+                        } else 1
+                        val totalCommit = if (base != null) base * plazas.toLong() * occurrenceCount.toLong() else 0L
                         when {
                             title.isBlank() -> localError = t(lang, "Falta el título.", "Falta o título.")
                             base == null || base <= 0 -> localError = t(lang, "Pago base inválido.", "Pagamento base inválido.")
@@ -414,8 +428,13 @@ private fun JobPublishScreen(ui: UiState, repo: Repository, lang: String, onBack
                             repeatWeekly && repeatDays.isEmpty() -> localError = t(lang, "Elige al menos un día de repetición.", "Escolha ao menos um dia de repetição.")
                             maxPerMinor < 1 || maxPerMinor > 1000 -> localError = t(lang, "Veces por día inválidas (1 a 1000).", "Vezes por dia inválidas (1 a 1000).")
                             !open && (target == null || minors.none { it.deviceId == target }) -> localError = t(lang, "Elige un menor asignado.", "Escolha um menor atribuído.")
+                            totalCommit > st.budgetAvailableCents -> localError = t(
+                                lang,
+                                "Presupuesto insuficiente: se necesitan ${fmtMoney(totalCommit, st.currency)} y hay ${fmtMoney(st.budgetAvailableCents, st.currency)} disponibles. No se puede publicar más de lo que el dinero permite.",
+                                "Orçamento insuficiente: são necessários ${fmtMoney(totalCommit, st.currency)} e há ${fmtMoney(st.budgetAvailableCents, st.currency)} disponíveis. Não se pode publicar mais do que o dinheiro permite."
+                            )
                             else -> {
-                                val commit = base * plazas.toLong()
+                                val commit = totalCommit
                                 val targetName = st.members.firstOrNull { it.deviceId == target }?.name ?: shortId(target ?: "")
                                 repo.proposeChange(
                                     type = "job.publish",

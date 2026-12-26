@@ -33,7 +33,7 @@ El compose no publica puertos al host: Caddy lo alcanza como `migov-relay:8090` 
 
 La app viene por defecto apuntando al relay público de la familia: **`https://migov.raasdev.xyz`**. No necesitas montar nada para usarla. Si quieres tu **propio relay**:
 
-1. Descarga un binario del release `relay-v1.1.0` en GitHub (`migov-relay-linux-amd64` o `migov-relay-linux-arm64`), o compílalo con `cd backend && go build -o relay .`, o usa el `deploy/docker-compose.yml` con Docker.
+1. Compílalo con `cd backend && go build -o relay .` o usa el `deploy/docker-compose.yml` con Docker (relay actual: 1.2.0 con purga de país en `/v1/country/delete`).
 2. Ejecútalo con `DB_PATH=/ruta/relay.db LISTEN_ADDR=:8090 ./migov-relay-linux-amd64` (detrás de HTTPS/Caddy o en tu LAN con `http://`).
 3. En la app, el miembro de **Gobierno** o **Banco** cambia la URL en **Ajustes → Conexión → URL del relay** antes de crear el país o invitar. La invitación (`migov1:...`) lleva la `relayUrl`, así que los nuevos miembros y recuperaciones usan automáticamente ese relay. Los menores no configuran URL: la reciben en la invitación.
 4. El relay es agnóstico y sin lógica de negocio: solo guarda sobres cifrados; puedes cambiar de relay cuando quieras desde Ajustes (los dispositivos deben usar el mismo para encontrarse).
@@ -62,7 +62,7 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.3.0`, minSdk 26, targetSdk 34.
+APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.4.0`, minSdk 26, targetSdk 34.
 
 - Onboarding por pasos: Acceder → perfil (Gobierno / Banco / Cliente) → crear país (wizard full-screen, solo Gobierno) o unirse con invitación por QR **o** código `migov1:...` (uno u otro). El menor registra nombre, edad y foto opcional; su documento ficticio se genera solo.
 - Recuperación de acceso: si un miembro pierde el teléfono, Gobierno o Banco genera un código firmado de un solo uso y 24 h (`migovr1:...`); en el dispositivo nuevo se escanea en Acceder → “¿Perdiste el acceso? Recuperar cuenta” y los datos (rol, saldos, multas e historial) se descargan automáticamente. El dispositivo anterior queda fuera.
@@ -80,6 +80,9 @@ APK verificado con `aapt`: paquete `dev.raas.migov`, versión `1.3.0`, minSdk 26
 - Interfaz por secciones: Ajustes, Gobierno, Banco y Trabajos son un menú propio y cada sección abre su pantalla dedicada con cabecera de regreso (idioma, dispositivo, aprobación, sincronización, guías, copia, conexión y zona peligrosa; presupuesto, reglas, manutención, inflación y cierre; caja, tasa, pagos por liquidar, cierre y liquidación; publicar, entregas por revisar, nómina y listados).
 - Sincronización y batería: el servicio en primer plano (`SyncService`) mantiene el proceso vivo como mensajería, pero **el sondeo lo marca el rol** (`Repository.pollDelayMs`): Gobierno y Banco consultan el relay **cada 30 s en línea** (60 s sin red) y tienen un botón de **pull manual (Sincronizar ahora)** en la barra superior; el Menor hace **un pull simple por minuto** en cada pantalla, y además sincroniza al abrir la app o antes de pedir algo. Cada sincronización en línea hace una petición directa al buzón (y ACK solo si hay eventos); `/healthz` solo se consulta al estar desconectado/desconocido. WorkManager cada 15 min y `BootReceiver` tras reiniciar; sin FCM. Notificaciones por rol/evento con `POST_NOTIFICATIONS`: al Menor le avisa cuando recibe un pago, nómina, aprobación de trabajo o multa (también si Gobierno/Banco aprueban y pagan un pago o nómina).
 - Eliminar el país: Gobierno (Ajustes → Zona peligrosa → Eliminar país, con PIN y conexión) pide al relay que purgue todos sus sobres, entregas, tombstones y dispositivos; el relay solo deja una marca mínima de país eliminado para avisar a los demás dispositivos (`410 country_deleted`), que borran sus datos locales al sincronizar. La app borra este dispositivo solo tras confirmar la purga en el relay. Sin conexión o con un relay antiguo muestra el error y no borra nada; **Restablecer este dispositivo** sigue siendo un borrado local independiente.
+- Actualizaciones sin límite de API: la app consulta la lista de releases por el feed Atom público de GitHub y descarga `migov-update.json` como asset del release (sin `api.github.com`), así no falla por el rate limit 403 de la API no autenticada. Solo considera releases de app `vX.Y.Z` y omite releases del relay.
+- Límites de dinero claros en Banco: no se publica más trabajo del que el presupuesto disponible permite (también validado en la vista previa de trabajos recurrentes); cancelar/eliminar devuelve como máximo lo realmente comprometido y nunca crea dinero ni mueve caja real; la cobertura de caja sigue exigiendo ≥ 100%.
+- Cuenta de menor no aceptada o eliminada: un menor pendiente de ingreso puede cancelar/limpiar su dispositivo; si Gobierno elimina su cuenta (o se recupera en otro dispositivo), su teléfono borra los datos locales al sincronizar y vuelve al inicio con aviso.
 - URL del relay configurable en Ajustes (por defecto `https://migov.raasdev.xyz`); permite `http://` en red local (`usesCleartextTraffic=true`).
 - La app avisa con banner “Servidor caído” cuando `/healthz` o la sincronización fallan y encola las acciones en el outbox local.
 - Invitaciones por QR/código firmado (vence 7 días, un solo uso); credenciales locales cifradas con Android Keystore.

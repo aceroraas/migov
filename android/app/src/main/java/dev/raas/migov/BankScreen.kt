@@ -59,6 +59,11 @@ private fun bankGuide(lang: String): List<String> = listOf(
     ),
     t(
         lang,
+        "Límites del dinero: el Banco no crea ni devuelve dinero que no existe. Publicar un trabajo exige plan aprobado y suficiente presupuesto disponible; nunca se publica más de lo que el dinero permite. Cancelar o eliminar un trabajo solo devuelve al presupuesto disponible lo que estaba comprometido (como máximo ese compromiso; nunca crea dinero) y no toca la caja real.",
+        "Limites do dinheiro: o Banco não cria nem devolve dinheiro que não existe. Publicar um trabalho exige plano aprovado e orçamento disponível suficiente; nunca se publica mais do que o dinheiro permite. Cancelar ou excluir um trabalho só devolve ao orçamento disponível o que estava comprometido (no máximo esse compromisso; nunca cria dinheiro) e não toca o caixa real."
+    ),
+    t(
+        lang,
         "Cierre mensual: al empezar el día 1 (hora del país) el mes anterior queda terminado. Este dispositivo lo cierra automáticamente al estar en línea, sin voto extra y del más antiguo al más nuevo; también puedes cerrarlo a mano. Cerrar calcula resúmenes por menor, paga la retribución de buen ciudadano si está activa y guarda una foto de caja y presupuesto. El sobrante no se toca: sigue disponible para el mes siguiente.",
         "Fechamento mensal: ao começar o dia 1 (hora do país) o mês anterior fica terminado. Este aparelho fecha automaticamente ao ficar online, sem voto extra e do mais antigo para o mais novo; você também pode fechar manualmente. Fechar calcula resumos por menor, paga a retribuição de bom cidadão se ativa e guarda uma foto de caixa e orçamento. A sobra não é tocada: segue disponível para o mês seguinte."
     ),
@@ -141,6 +146,8 @@ fun BankScreen(ui: UiState, repo: Repository, lang: String) {
                 SectionCard(title = t(lang, "Secciones del Banco", "Seções do Banco")) {
                     InfoRow(t(lang, "Tasa vigente", "Taxa vigente"), "${fmtPpm(effectiveRate)} ${st.currency} / 1 real")
                     InfoRow(t(lang, "Presupuesto de $currentMonth", "Orçamento de $currentMonth"), if (budgetApproved) t(lang, "Aprobado", "Aprovado") else t(lang, "Sin aprobar", "Não aprovado"))
+                    InfoRow(t(lang, "Disponible para publicar", "Disponível para publicar"), fmtMoney(st.budgetAvailableCents, st.currency))
+                    InfoRow(t(lang, "Comprometido en trabajos", "Comprometido em trabalhos"), fmtMoney(st.budgetCommittedCents, st.currency))
                     InfoRow(t(lang, "Obligaciones totales", "Obrigações totais"), fmtMoney(Reducer.obligationsCents(st), st.currency))
                 }
             }
@@ -517,8 +524,11 @@ private fun BankBudgetScreen(ui: UiState, repo: Repository, lang: String, onBack
                     )
                 }
                 Spacer(Modifier.height(6.dp))
-                InfoRow(t(lang, "Disponible", "Disponível"), fmtMoney(st.budgetAvailableCents, st.currency), emphasize = true)
+                InfoRow(t(lang, "Disponible para nuevos trabajos", "Disponível para novos trabalhos"), fmtMoney(st.budgetAvailableCents, st.currency), emphasize = true)
                 InfoRow(t(lang, "Comprometido", "Comprometido"), fmtMoney(st.budgetCommittedCents, st.currency))
+                if (plan != null) {
+                    InfoRow(t(lang, "Presupuesto aprobado (total al aprobar)", "Orçamento aprovado (total ao aprovar)"), fmtMoney(plan.availableAtApprovalCents + plan.committedAtApprovalCents, st.currency), emphasize = true)
+                }
                 Spacer(Modifier.height(6.dp))
                 Text(
                     t(
@@ -528,6 +538,14 @@ private fun BankBudgetScreen(ui: UiState, repo: Repository, lang: String, onBack
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(6.dp))
+                NoticeTip(
+                    t(
+                        lang,
+                        "Reglas duras del Banco: no se puede publicar más trabajo del que el presupuesto disponible permite; cancelar o eliminar un trabajo solo devuelve como máximo lo que estaba comprometido (nunca crea dinero) y no mueve caja real. La caja real debe cubrir siempre el 100% de las obligaciones.",
+                        "Regras duras do Banco: não se pode publicar mais trabalho do que o orçamento disponível permite; cancelar ou excluir um trabalho só devolve no máximo o que estava comprometido (nunca cria dinheiro) e não move caixa real. O caixa real deve cobrir sempre 100% das obrigações."
+                    )
                 )
                 if (plan != null) {
                     Spacer(Modifier.height(8.dp))

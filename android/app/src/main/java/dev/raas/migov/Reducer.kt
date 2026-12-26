@@ -95,6 +95,10 @@ object Reducer {
             }.map { job.id to it.id }
         }
 
+    /** Never release more budget than is actually committed: cancelling/deleting cannot create money. */
+    private fun releasableCommitment(s: CountryState, requested: Long): Long =
+        min(requested.coerceAtLeast(0), s.budgetCommittedCents.coerceAtLeast(0))
+
     private fun zoneOf(timezone: String): ZoneId = try { ZoneId.of(timezone) } catch (_: Exception) { ZoneId.of("America/Sao_Paulo") }
 
     /** Next date on or after [base] whose ISO weekday (1=Mon..7=Sun) equals [isoDay]. */
@@ -961,15 +965,16 @@ object Reducer {
         val inst = job.instances.firstOrNull { it.id == instId } ?: return fail(s, "instance_not_found")
         if (inst.status != InstanceStatus.ACCEPTED && inst.status != InstanceStatus.COMPLETED) return fail(s, "invalid_status")
         val base = job.baseCents
+        val release = releasableCommitment(s, min(base, job.committedCents))
         val ni = inst.copy(status = InstanceStatus.REJECTED, confirmReason = e.payload.str("reason"))
         val nj = job.copy(
             instances = job.instances.map { if (it.id == instId) ni else it },
-            committedCents = max(0, job.committedCents - base)
+            committedCents = max(0, job.committedCents - release)
         )
         var ns = s.copy(
             jobs = s.jobs.map { if (it.id == jobId) nj else it },
-            budgetCommittedCents = max(0, s.budgetCommittedCents - base),
-            budgetAvailableCents = s.budgetAvailableCents + base
+            budgetCommittedCents = max(0, s.budgetCommittedCents - release),
+            budgetAvailableCents = s.budgetAvailableCents + release
         )
         ns = addLedger(ns, e, "Trabajo rechazado: ${job.title}", base, refId = jobId)
         return ok(ns)
@@ -982,10 +987,10 @@ object Reducer {
         if (!job.active || job.cancelled) return fail(s, "job_inactive")
         // Worked/completed jobs are historical accounting records: never cancel or delete them.
         if (job.instances.any { it.status != InstanceStatus.REJECTED }) return fail(s, "job_has_active_instances")
-        val release = job.committedCents.coerceAtLeast(0)
+        val release = releasableCommitment(s, job.committedCents)
         val nj = job.copy(active = false, cancelled = true, committedCents = 0)
         // Cancelled jobs are not completed jobs; keep them only as internal tombstones (hidden from lists
-        // and not added to the ledger/history, as requested).
+        // and not added to the ledger/history, as requested). Release is capped by actual committed budget.
         val ns = s.copy(
             jobs = s.jobs.map { if (it.id == jobId) nj else it },
             budgetCommittedCents = max(0, s.budgetCommittedCents - release),
@@ -1000,8 +1005,9 @@ object Reducer {
         val jobId = e.payload.reqStr("jobId") ?: return fail(s, "missing_jobId")
         val job = s.jobs.firstOrNull { it.id == jobId } ?: return fail(s, "job_not_found")
         if (job.instances.any { it.status != InstanceStatus.REJECTED }) return fail(s, "job_has_work")
-        val release = if (job.active && !job.cancelled) job.committedCents.coerceAtLeast(0) else 0L
+        val release = if (job.active && !job.cancelled) releasableCommitment(s, job.committedCents) else 0L
         // Deleted jobs disappear completely from the app and are not written to the ledger/history.
+        // Never returns more than the country actually had committed (cannot create money).
         val ns = s.copy(
             jobs = s.jobs.filter { it.id != jobId },
             budgetCommittedCents = max(0, s.budgetCommittedCents - release),

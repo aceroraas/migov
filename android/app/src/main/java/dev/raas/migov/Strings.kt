@@ -193,6 +193,7 @@ fun errorText(lang: String, code: String): String = when (code) {
     "register_failed" -> t(lang, "No se pudo registrar el dispositivo en el relay.", "Não foi possível registrar o aparelho no relay.")
     "inbox_failed" -> t(lang, "No se pudo leer el buzón.", "Não foi possível ler a caixa de entrada.")
     "country_deleted" -> t(lang, "Este país fue eliminado. Tus datos locales se borraron.", "Este país foi excluído. Seus dados locais foram apagados.")
+    "account_removed" -> t(lang, "Tu cuenta fue eliminada o recuperada en otro dispositivo. Tus datos locales se borraron.", "Sua conta foi excluída ou recuperada em outro aparelho. Seus dados locais foram apagados.")
     "delete_country_failed" -> t(lang, "No se pudo avisar al relay para eliminar el país; inténtalo de nuevo con conexión.", "Não foi possível avisar o relay para excluir o país; tente de novo com conexão.")
     "relay_update_required" -> t(lang, "El relay actual no permite eliminar el país (requiere relay 1.2.0). No se borró nada; actualiza el relay o usa Restablecer este dispositivo.", "O relay atual não permite excluir o país (requer relay 1.2.0). Nada foi apagado; atualize o relay ou use Redefinir este aparelho.")
     else -> t(lang, "No se pudo completar la acción ($code).", "Não foi possível concluir a ação ($code).")

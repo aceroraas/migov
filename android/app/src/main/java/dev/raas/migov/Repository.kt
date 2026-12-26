@@ -903,7 +903,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
         scope.launch {
             mutex.withLock {
                 ensureLoadedLockedOnly()
-                if (data.identity?.role == Roles.MINOR || localMemberLocked()?.role == Roles.MINOR) {
+                // Only an ACTIVE minor member is blocked from resetting. A minor whose join request was
+                // never accepted (no state yet) or whose account was deleted/removed can clear the device.
+                if (!canResetLocalAccount(localMemberLocked()?.role)) {
                     setFlashLocked("minor_cannot_reset", false)
                     return@withLock
                 }
@@ -1496,7 +1498,17 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
             }
             if (ackErr != null) return ackErr
         }
-        if (stateChanged) publish()
+        if (stateChanged) {
+            val stNow = data.state
+            val localId = data.identity?.deviceId
+            // A device removed by member.delete (or superseded by member.recover) must wipe its local
+            // account and return to onboarding instead of keeping stale data.
+            if (stNow != null && localId != null && stNow.members.none { it.deviceId == localId && it.active }) {
+                wipeCountryDataLocked("account_removed")
+            } else {
+                publish()
+            }
+        }
         return null
     }
 
@@ -1926,6 +1938,9 @@ class Repository(context: Context, private val transport: RelayTransport = HttpR
     }
 
     companion object {
+        /** Pending joiners (no state yet) and removed/deleted accounts may clear the device; active minors cannot. */
+        fun canResetLocalAccount(localMemberRole: String?): Boolean = localMemberRole != Roles.MINOR
+
         const val PIN_MAX_ATTEMPTS = 5
         const val PIN_LOCK_MS = 60_000L
 

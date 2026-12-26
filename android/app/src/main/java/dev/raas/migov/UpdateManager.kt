@@ -90,7 +90,12 @@ object UpdateManager {
         }
     }
 
-    /** Latest GitHub app release that includes a machine-readable migov-update.json asset. */
+    /**
+     * Latest GitHub app release that includes a machine-readable migov-update.json asset.
+     * Uses the public releases Atom feed + release asset URL instead of api.github.com, because
+     * the unauthenticated REST API is rate-limited per shared IP (403) and made "check updates" fail.
+     * Relay releases (tags starting with relay-) are skipped; only vX.Y.Z app releases are considered.
+     */
     suspend fun fetchLatestRelease(): UpdateCheckResult = withContext(Dispatchers.IO) {
         try {
             val client = OkHttpClient.Builder()
@@ -99,32 +104,32 @@ object UpdateManager {
                 .callTimeout(35, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .build()
-            val apiReq = Request.Builder()
-                .url("https://api.github.com/repos/$REPO/releases?per_page=20")
-                .header("Accept", "application/vnd.github+json")
+            val feedReq = Request.Builder()
+                .url("https://github.com/$REPO/releases.atom")
                 .header("User-Agent", "MIGOV-Android")
                 .build()
-            val releasesText = client.newCall(apiReq).execute().use { resp ->
+            val feed = client.newCall(feedReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext UpdateCheckResult(error = "github_http_${resp.code}")
                 resp.body?.string().orEmpty()
             }
-            val releases = AppJson.parseToJsonElement(releasesText) as? JsonArray
-                ?: return@withContext UpdateCheckResult(error = "invalid_update_manifest")
-            for (el in releases) {
-                val rel = el as? JsonObject ?: continue
-                val draft = (rel["draft"] as? JsonPrimitive)?.booleanOrNull ?: false
-                val pre = (rel["prerelease"] as? JsonPrimitive)?.booleanOrNull ?: false
-                val tag = rel.str("tag_name")
-                if (draft || pre || !tag.startsWith("v")) continue
-                val assets = rel["assets"] as? JsonArray ?: continue
-                val manifestAsset = assets.mapNotNull { it as? JsonObject }.firstOrNull { it.str("name") == "migov-update.json" }
-                if (manifestAsset == null) continue
-                val manifestUrl = manifestAsset.str("browser_download_url")
-                if (!manifestUrl.startsWith("https://github.com/")) continue
+            val tagRegex = Regex("""https://github\.com/[^\"]+/releases/tag/([^\"<]+)""")
+            val appTags = tagRegex.findAll(feed)
+                .map { it.groupValues[1] }
+                .distinct()
+                .filter { Regex("v[0-9]+\\.[0-9]+\\.[0-9]+.*").matches(it) }
+                .take(10)
+                .toList()
+            if (appTags.isEmpty()) return@withContext UpdateCheckResult(error = "no_update_manifest")
+            for (tag in appTags) {
+                val manifestUrl = "https://github.com/$REPO/releases/download/$tag/migov-update.json"
                 val manifestReq = Request.Builder().url(manifestUrl).header("User-Agent", "MIGOV-Android").build()
-                val manifestText = client.newCall(manifestReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    resp.body?.string()
+                val manifestText = try {
+                    client.newCall(manifestReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        resp.body?.string()
+                    }
+                } catch (_: Exception) {
+                    null
                 } ?: continue
                 val update = parseUpdateJson(manifestText) ?: continue
                 return@withContext UpdateCheckResult(update = update, error = null)

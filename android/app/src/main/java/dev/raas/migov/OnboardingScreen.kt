@@ -213,7 +213,7 @@ private fun WelcomeScreen(ui: UiState, lang: String, repo: Repository, onAccess:
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             LanguageSwitch(lang, repo)
         }
-        if (ui.flash == "country_deleted") {
+        if (ui.flash == "country_deleted" || ui.flash == "account_removed") {
             Spacer(Modifier.height(8.dp))
             FlashBanner(ui.flash, ui.flashOk, lang) { repo.clearFlash() }
         }

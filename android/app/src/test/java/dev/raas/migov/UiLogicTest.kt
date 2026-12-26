@@ -68,6 +68,13 @@ class UiLogicTest {
         assertEquals("1 dia, 2 horas", formatDuration("pt", (26L * 3600L) * 1000L))
     }
 
+    @Test fun pendingOrDeletedMinorCanResetButActiveMinorCannot() {
+        // Pending join has no local member yet, and a deleted/recovered account has localMemberRole null.
+        assertTrue(Repository.canResetLocalAccount(null))
+        assertTrue(Repository.canResetLocalAccount(Roles.OBSERVER))
+        assertTrue(!Repository.canResetLocalAccount(Roles.MINOR))
+    }
+
     @Test fun outOfOrderFundingErrorsAreRetriedNotDropped() {
         listOf("insufficient_cash", "insufficient_budget", "coverage_below_100", "insufficient_free", "budget_not_approved").forEach {
             assertTrue("$it must be retried", Repository.isTransientError(it))

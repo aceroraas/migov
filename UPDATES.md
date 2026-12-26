@@ -4,7 +4,7 @@
 
 - El APK **no viaja por el relay**. Se publica como asset en un GitHub Release del repositorio `aceroraas/migov`.
 - El relay solo reparte un evento firmado y pequeño de Gobierno: `app.update.approve`.
-- Las apps leen la última release de GitHub, pero **solo descargan si Gobierno anunció esa versión**. Si Gobierno no aprueba nada, nadie actualiza (puede negarse).
+- Las apps leen la última release de app de GitHub por el feed Atom (`releases.atom`) y el asset `migov-update.json` (no usan `api.github.com`, evitando el rate limit 403), pero **solo descargan si Gobierno anunció esa versión**. Si Gobierno no aprueba nada, nadie actualiza (puede negarse).
 - Gobierno puede anunciar una versión como **opcional** o **obligatoria**. Si es obligatoria, `MigovRoot` muestra una pantalla de “Actualización requerida por Gobierno” y bloquea el uso de MIGOV (no bloquea el teléfono) hasta instalar.
 - Gobierno puede **retirar el anuncio** (`app.update.cancel`); los que ya instalaron la conservan.
 - Gobierno ve el estado por miembro (`DOWNLOADING`, `READY`, `INSTALLED`, `FAILED`) reportado con eventos firmados `app.update.status`.

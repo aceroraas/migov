@@ -1370,6 +1370,50 @@ class ReducerTest {
         assertEquals(ledgerBeforeDelete, afterDelete.ledger.size)
     }
 
+    @Test fun publishRecurringBlockedWhenTotalExceedsAvailableBudget() {
+        val st = base(approvedMonth = "2026-02", caja = 1_000_000, budget = 5000)
+        // Tue 2026-02-10 + Wed/Fri through end of February = 6 occurrences x 1000 = 6000 > 5000.
+        fail(st, ev("pub-over", "job.publish", govId, jsonObj(
+            "id" to "over", "title" to "Extra", "description" to "", "baseCents" to 1000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0,
+            "repeatDays" to kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive(3)); add(kotlinx.serialization.json.JsonPrimitive(5))
+            },
+            "maxPerMinor" to 1
+        ), t0), "insufficient_budget")
+        assertTrue(st.jobs.isEmpty())
+        assertEquals(5000L, st.budgetAvailableCents)
+        assertEquals(0L, st.budgetCommittedCents)
+    }
+
+    @Test fun cancelAndDeleteNeverReturnMoreThanCommittedBudget() {
+        var st = base(approvedMonth = "2026-02", caja = 1_000_000, budget = 100_000)
+        st = apply(st, ev("pub-cap", "job.publish", govId, jsonObj(
+            "id" to "cap-1", "title" to "Cap", "description" to "", "baseCents" to 10_000L,
+            "open" to false, "assigneeId" to m1, "plazas" to 1, "deadlineAt" to 0L,
+            "payMode" to "DIRECT", "payDay" to 0
+        ), t0))
+        assertEquals(90_000L, st.budgetAvailableCents)
+        assertEquals(10_000L, st.budgetCommittedCents)
+        // Corrupted/legacy state where total committed (3000) is lower than the job commitment (10000):
+        // cancelling may only release the 3000 that really existed, never create money.
+        val broken = st.copy(budgetCommittedCents = 3000L)
+        val obligationsBefore = Reducer.obligationsCents(broken)
+        val cancelled = apply(broken, ev("cancel-cap", "job.cancel", govId, jsonObj("jobId" to "cap-1", "reason" to "x"), t0 + 1))
+        assertEquals(93_000L, cancelled.budgetAvailableCents)
+        assertEquals(0L, cancelled.budgetCommittedCents)
+        assertEquals(obligationsBefore, Reducer.obligationsCents(cancelled))
+        // Same cap for direct deletion of an active unused job.
+        val broken2 = st.copy(budgetCommittedCents = 2500L)
+        val obligationsBefore2 = Reducer.obligationsCents(broken2)
+        val deleted = apply(broken2, ev("delete-cap", "job.delete", govId, jsonObj("jobId" to "cap-1"), t0 + 2))
+        assertTrue(deleted.jobs.none { it.id == "cap-1" })
+        assertEquals(92_500L, deleted.budgetAvailableCents)
+        assertEquals(0L, deleted.budgetCommittedCents)
+        assertEquals(obligationsBefore2, Reducer.obligationsCents(deleted))
+    }
+
     @Test fun openJobMaxPerMinorAppliesPerDayOnSameOccurrence() {
         var st = base(approvedMonth = "2026-02", free1 = 0, caja = 1_000_000, budget = 100_000)
         st = apply(st, ev("pub-day", "job.publish", govId, jsonObj(
